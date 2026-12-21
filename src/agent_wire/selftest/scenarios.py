@@ -197,6 +197,18 @@ def scenarios() -> dict[str, Scenario]:
                             {"web.archive.org/web/20200101000000id_/": ARTICLE}, ["eleven hours"]),
         "polymarket": Scenario("read", "https://polymarket.com/event/fed-oct", {"events?slug": [event]},
                                ["Fed decision in October?", "Markets:"]),
+        "predictasiax": Scenario("read", "https://predictasiax.com/market/m_btc_150k", {
+            "/v1/markets/m_btc_150k/resolution": {"ok": True, "data": {"status": "trading"}},
+            "/v1/markets?q=m_btc_150k": {
+                "ok": True, "api_version": "v1",
+                "data": {"markets": [{
+                    "id": "m_btc_150k", "title": "Will BTC exceed $150k?", "category": "crypto",
+                    "question": "Will BTC exceed $150k?", "prices": {"yes": 0.42, "no": 0.58},
+                    "volume_usd": "12.50", "open_interest_usd": "0", "status": "trading",
+                    "closes_at_ms": 1798761600000, "created_at_ms": 1797000000000,
+                }], "page": {"next_cursor": None, "limit": 10}},
+            },
+        }, ["Will BTC exceed $150k?", "Prices via PredictAsiaX — predictasiax.com", "[LOW LIQUIDITY]"]),
         "news": Scenario("search", "big launch", {"news.google.com": fetched(GNEWS, ctype="application/xml"),
                                                   "techmeme.com": "<html>down</html>"}, ["Big launch"]),
         "stocktwits": Scenario("feed", "$NVDA", {"streams/symbol/NVDA": stream}, ["NVIDIA", "Bullish"]),
