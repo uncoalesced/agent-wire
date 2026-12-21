@@ -18,9 +18,12 @@ CORE = (
 )
 TECH = ("devto", "stackoverflow")
 ALL_SOURCES = (*CORE, *TECH, "arxiv", "stocktwits", "x", "lobsters")
+OPT_IN_SOURCES = ("predictasiax",)
+VALID_SOURCES = (*ALL_SOURCES, *OPT_IN_SOURCES)
 ALIASES = {"hn": "hackernews", "gh": "github", "yt": "youtube", "so": "stackoverflow",
            "bsky": "bluesky", "fediverse": "bluesky", "twitter": "x", "techmeme": "news",
-           "papers": "arxiv", "dev.to": "devto", "markets": "polymarket"}  # fmt: skip
+           "papers": "arxiv", "dev.to": "devto", "markets": "polymarket",
+           "pax": "predictasiax"}  # fmt: skip
 DEPTHS = {"quick": {"per_source": 5, "deep_reads": 0, "queries": 1},
           "default": {"per_source": 8, "deep_reads": 3, "queries": 1},
           "deep": {"per_source": 15, "deep_reads": 6, "queries": 2}}  # fmt: skip
@@ -157,9 +160,9 @@ def normalize_sources(sources) -> list[str] | None:
         key = ALIASES.get(s.strip().lower(), s.strip().lower())
         if key == "all":
             return list(ALL_SOURCES)
-        if key not in ALL_SOURCES:
+        if key not in VALID_SOURCES:
             raise ValueError(
-                f"unknown research source {s!r}; choose from: {', '.join(ALL_SOURCES)}"
+                f"unknown research source {s!r}; choose from: {', '.join(VALID_SOURCES)}"
             )
         out.append(key)
     return list(dict.fromkeys(out))
