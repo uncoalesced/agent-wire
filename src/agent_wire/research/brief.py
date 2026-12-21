@@ -127,6 +127,11 @@ def to_markdown(r: ResearchResult, max_clusters: int | None = None) -> str:
         out += [f"- [{i.hit.title}]({i.hit.url}) · {i.hit.snippet} · {engagement_line(i.hit.engagement)}"
                 for i in markets[:4]]  # fmt: skip
 
+    if r.predictasiax_markets:
+        out += ["", "## PredictAsiaX", "Prices via PredictAsiaX — predictasiax.com"]
+        out += [f"- [{i.hit.title}]({i.hit.url}) · {i.hit.snippet}"
+                for i in r.predictasiax_markets[:4]]  # fmt: skip
+
     if r.library:
         out += ["", "## From your library"]
         out += [f"- {x['created_at'][:10]} · run #{x['id']} · {x['topic']}: {x['headline']}"
@@ -169,6 +174,7 @@ def to_dict(r: ResearchResult) -> dict:
         "counts": r.counts, "gaps": r.gaps, "subjects": r.subjects, "topics": r.topics,
         "person": r.person, "library": r.library, "headline": headline(r),
         "markets": [item(i) for i in r.markets],
+        "predictasiax_markets": [item(i) for i in r.predictasiax_markets],
         "link_status": {u: {"verdict": c.verdict, "status": c.status, "archive": c.archive,
                             "note": c.note} for u, c in r.link_status.items()},
         "clusters": [{"title": c.title, "score": c.score, "momentum": c.momentum(p.until),
