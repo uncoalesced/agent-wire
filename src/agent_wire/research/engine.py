@@ -25,7 +25,7 @@ from agent_wire.verify.citations import Check, Checker, Citation
 
 SOURCE_CHANNEL = {"reddit": "reddit", "hackernews": "hackernews", "youtube": "youtube",
                   "github": "github", "news": "news", "bluesky": "fediverse",
-                  "mastodon": "fediverse", "polymarket": "polymarket", "web": "search",
+                  "mastodon": "fediverse", "polymarket": "polymarket", "predictasiax": "predictasiax", "web": "search",
                   "devto": "devto", "stackoverflow": "stackoverflow", "arxiv": "arxiv",
                   "stocktwits": "stocktwits", "x": "x", "lobsters": "hackernews"}  # fmt: skip
 SOURCE_TIMEOUT_S = {"reddit": 60, "web": 30}  # Arctic Shift and engine fan-out are slower
@@ -62,6 +62,7 @@ class ResearchResult:
     person: str | None = None
     library: list[dict] = field(default_factory=list)
     markets: list[Item] = field(default_factory=list)  # Polymarket odds, shown on their own
+    predictasiax_markets: list[Item] = field(default_factory=list)  # PredictAsiaX, kept separate
     link_status: dict[str, Check] = field(default_factory=dict)  # url -> probe, links checked
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     elapsed_ms: int = 0
@@ -238,7 +239,10 @@ class Researcher:
             if s not in answered and s not in result.gaps:
                 result.gaps[s] = "answered, but nothing on-topic inside the window"
         result.markets = [i for i in scored if i.source == "polymarket"]
-        result.clusters = cluster([i for i in scored if i.source != "polymarket"])
+        result.predictasiax_markets = [i for i in scored if i.source == "predictasiax"]
+        result.clusters = cluster(
+            [i for i in scored if i.source not in ("polymarket", "predictasiax")]
+        )
         await self._deep_read(plan, result)
 
     def _compare(self, plan: Plan, items: list[Item]) -> list[dict]:
@@ -348,6 +352,7 @@ class Researcher:
             "github": lambda: gh.search(f"created:>{day} stars:>20", limit=15, sort="stars"),
             "news": lambda: news.techmeme(since=plan.since),
             "polymarket": lambda: self.ctx.channel("polymarket").trending_hits(10),
+            "predictasiax": lambda: self.ctx.channel("predictasiax").trending_hits(10),
             "mastodon": mastodon_trends,
             "lobsters": lambda: self._lobsters("", 25),
         }
@@ -368,7 +373,10 @@ class Researcher:
         scored = score_items(items, "", plan.since, plan.until, plan.days, floor=0.0)
         result.counts = dict(Counter(i.source for i in scored))
         result.markets = [i for i in scored if i.source == "polymarket"]
-        result.clusters = cluster([i for i in scored if i.source != "polymarket"])
+        result.predictasiax_markets = [i for i in scored if i.source == "predictasiax"]
+        result.clusters = cluster(
+            [i for i in scored if i.source not in ("polymarket", "predictasiax")]
+        )
         result.topics = rising_topics(result.clusters, plan.until)
 
 
