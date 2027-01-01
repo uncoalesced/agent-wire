@@ -107,7 +107,8 @@ def _write(path: Path, text: str, t: Target, r: Result) -> None:
         old = _read(path) if path.exists() else None
         if old != text:
             if old is not None and path not in t.backed_up:
-                shutil.copy2(path, path.with_name(path.name + ".bak"))
+                bak = path.with_name(path.name + ".bak")  # the file as it was before agent-wire
+                shutil.copy2(path, path.with_name(path.name + ".bak2") if bak.exists() else bak)
                 t.backed_up.add(path)
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_text(text, encoding="utf-8")
@@ -127,10 +128,13 @@ def _keep_yours(entry: dict, old: object) -> dict:
     if not isinstance(old, dict) or "command" not in old:
         return entry
     env = old.get("env")
-    return {**old, **entry, "env": {**(env if isinstance(env, dict) else {}), **entry["env"]}}
+    kept = {k: old[k] for k in ("tools",) if k in old}  # the tools you allowed, not ours again
+    return {**old, **entry, **kept,
+            "env": {**(env if isinstance(env, dict) else {}), **entry["env"]}}  # fmt: skip
 
 
-def _merge_json(path: Path, section: str, entry: dict, t: Target, r: Result) -> None:
+def _merge_json(path: Path, section: str, entry: dict, t: Target, r: Result,
+                top: dict | None = None) -> None:  # fmt: skip
     raw = _read(path).strip()
     try:
         data = json.loads(raw) if raw else {}
@@ -140,6 +144,7 @@ def _merge_json(path: Path, section: str, entry: dict, t: Target, r: Result) -> 
         ) from e
     if not isinstance(data, dict):
         raise ValueError(f"{path} does not hold a JSON object")  # noqa: TRY004 - CLI reports ValueError
+    data.update(top or {})
     servers = data.get(section) or {}
     if not isinstance(servers, dict):
         raise ValueError(f"{path}: {section} is not an object; add agent_wire by hand")  # noqa: TRY004
@@ -210,6 +215,7 @@ def _merge_hermes_yaml(path: Path, entry: dict, t: Target, r: Result) -> None:
         r.notes.append(f"{path} already registers {SERVER}; left unchanged")
         return
     # YAML siblings must line up, so copy the indent of the first server already there.
+    text += "" if not text or text.endswith("\n") else "\n"
     child = re.search(r"(?m)^mcp_servers:[ \t]*\n(?:[ \t]*(?:#.*)?\n)*( +)\S", text)
     i = child[1] if child else "  "
     block = (f"{i}{SERVER}:\n{i}  command: {entry['command']}\n{i}  args: {json.dumps(entry['args'])}\n"
@@ -328,14 +334,14 @@ def _roo(t: Target, r: Result) -> None:
 
 def _gemini(t: Target, r: Result) -> None:
     base = t.home / ".gemini" / "extensions" / "agent-wire"
-    manifest = {
+    path = base / "gemini-extension.json"
+    ours = {
         "name": "agent-wire",
         "version": __version__,
         "description": "Live web and platform access: token-compressed, privacy-firewalled.",
         "contextFileName": "GEMINI.md",
-        "mcpServers": {SERVER: server_entry(t.profile, base / ".wire")},
     }
-    _write(base / "gemini-extension.json", json.dumps(manifest, indent=2) + "\n", t, r)
+    _merge_json(path, "mcpServers", server_entry(t.profile, base / ".wire"), t, r, ours)
     _write(base / "GEMINI.md", _body(asset("SKILL.md")), t, r)
 
 
@@ -373,7 +379,8 @@ def _remote(name: str, label: str, extra: str = ""):
             f"{label} reaches agent-wire over HTTPS; nothing is written to disk",
             "server URL: https://<your-host>/mcp   transport: streamable HTTP",
             "start it (token from WIRE_TOKEN, 16+ characters): "
-            + "uvx agent-wire-cli serve --transport http --remote --port 8765",
+            + "uvx agent-wire-cli serve --transport http --remote --port 8765 "
+            "--allowed-host <your-host>",
             "remote mode is anonymous only: no wire_me, no vault, no private addresses",
             "never expose it publicly without authentication: set a token or put OAuth in front",
         ]
