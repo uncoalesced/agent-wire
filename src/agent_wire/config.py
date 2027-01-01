@@ -36,7 +36,7 @@ def _client_dir(path: Path) -> Path | None:
 
 def resolve_wire_home() -> Path:
     if env := os.environ.get("WIRE_HOME"):
-        return Path(env)
+        return Path(env).expanduser()
     # Claude Code's per-plugin data dir survives plugin updates; the plugin root does not.
     if data := os.environ.get("CLAUDE_PLUGIN_DATA"):
         return Path(data)
