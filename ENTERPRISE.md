@@ -10,7 +10,7 @@ agent-wire sits between an AI agent and the open web. It treats these as hostile
 | --- | --- |
 | A page tries to steer the agent (prompt injection) | Inbound shield: hidden text is stripped, instructions in plain view are flagged, quoted content is fenced as `[UNTRUSTED_EXTERNAL_DATA]`. Alerts go to an out-of-band ledger. |
 | The agent, or a page steering it, reaches your network | SSRF guard on every request and redirect hop: loopback, LAN, link-local and cloud-metadata addresses are refused. Remote mode cannot turn that off. |
-| The agent leaks your identity | Remote mode has no `wire_me`, no vault, no cookies. Outbound text is scrubbed for tokens, cookies and private IPs. |
+| The agent leaks your identity | Remote mode has no `wire_me`, no vault, no cookies and none of the operator's keys. Outbound text is scrubbed for tokens, cookies and private IPs. |
 | An agent runs away (loops, bulk fetching) | Call and byte budgets, a repeat-call stop, a kill switch. |
 | Nobody can say what an agent did | A signed, hash-chained audit log. |
 | A stranger reaches the server | Bearer token or OAuth, `Host` and `Origin` checks, no non-loopback listener without credentials. |
@@ -24,11 +24,13 @@ Not covered: a model that obeys instructions found in a page (the shield flags t
 **Hosted clients (ChatGPT, Gemini Enterprise, Microsoft 365 Copilot).** Run remote mode and put HTTPS in front of it:
 
 ```bash
-WIRE_TOKEN=<16+ random characters> uvx agent-wire-cli serve --transport http --remote --port 8765
+WIRE_TOKEN=<16+ random characters> uvx agent-wire-cli serve --transport http --remote --port 8765 --allowed-host <public host name>
 ```
 
 - Remote mode is anonymous only and listens on `127.0.0.1` by default. `--host` can change that, but only together with a token or OAuth; otherwise it refuses to start.
-- It does not terminate TLS. Use a reverse proxy, a tunnel or your platform's gateway for HTTPS, and keep the agent-wire port off the public network. If a proxy rewrites the `Host` header, pass `--allowed-host` and `--allowed-origin` for the names clients use.
+- It does not terminate TLS. Use a reverse proxy, a tunnel or your platform's gateway for HTTPS, and keep the agent-wire port off the public network. Pass `--allowed-host` (and `--allowed-origin` for browser clients) with the name clients use. Requests under any other name get a 421, including through a tunnel.
+- It uses none of the operator's keys (`GITHUB_TOKEN`, a `gh` login, `EXA_API_KEY`, Reddit and transcription keys) and no headless browser, so GitHub's anonymous rate limit applies and pages that need JavaScript may not read. `WIRE_SEARXNG_URL` still works.
+- Callers share nothing: no "unchanged since last read" answers, no research library, and a short `wire_status` with no paths or sites.
 - Prefer a private path (tunnel, private endpoint, gateway) over a public URL. Never run a public URL without authentication: anyone who finds it fetches pages through your connection.
 
 **Authentication.** Either or both of:
@@ -36,11 +38,11 @@ WIRE_TOKEN=<16+ random characters> uvx agent-wire-cli serve --transport http --r
 - `--token` or `WIRE_TOKEN`: one shared secret, at least 16 characters, compared in constant time. Simple; it identifies the deployment, not a person.
 - OAuth 2.0 access tokens (JWT): `--oauth-issuer`, `--oauth-audience` and `--jwks-uri` (https) or `--jwks-file`. agent-wire checks the signature against the issuer's keys, the issuer, the audience, `sub`, and `exp` (required, 30 seconds of clock leeway); `nbf` is honoured when present. Algorithms are limited to the RS, PS, ES and EdDSA families, so `none` and HMAC tokens are refused, as are tokens over 16 KB or not in compact three-part form. Keys are cached for five minutes and re-fetched, at most once a minute, when a token fails to verify, so key rotation works. It is meant for Microsoft Entra ID, Okta, Auth0, Keycloak and other OIDC providers; it was tested against generated keys, not against each vendor.
 
-**Scopes.** If a token has a `scope` (space separated) or `scp` (list) claim, it limits the tools: `wire:*` allows all, otherwise name the tools (`wire_read wire_search`). A token with no scope claim is not limited by scope; restrict who gets a token at the issuer. A denied call returns `FORBIDDEN`.
+**Scopes.** If a token has a `scope` (space separated) or `scp` (list) claim, it limits the tools: `wire:*` allows all, otherwise name the tools (`wire_read wire_search`). A token with no scope claim is not limited by scope; restrict who gets a token at the issuer. A denied call returns `FORBIDDEN`. Scopes hold with or without a `policy.toml`, and inside Code Mode: a script needs `wire_run` and the scope of every tool it calls.
 
 ## Policy
 
-Put `policy.toml` in `WIRE_HOME`. It applies to every transport, including local stdio.
+Put `policy.toml` in `WIRE_HOME`. It applies to every transport, including local stdio, and to calls made inside a `wire_run` script. The `wire watch` and `wire brief` shell commands follow the domain rules but not the budgets.
 
 ```toml
 allow_domains = ["github.com", "docs.python.org"]   # empty = any public site
@@ -55,9 +57,10 @@ audit = true                                        # signed audit log
 ```
 
 - **Domains** match the host or any subdomain on a dot boundary (`github.com` allows `api.github.com`, not `evilgithub.com` or `github.com.evil.io`). The check runs on every URL the server fetches, including each redirect hop, so an allowed site cannot redirect an agent to a denied one.
+- **Disabled tools** are refused directly and inside scripts.
 - **Budgets** count calls and returned bytes in memory per server process and reset at midnight UTC. A restart resets them; persist them yourself if that matters.
 - **Kill switch.** Create the file (an empty file named `KILL` inside `WIRE_HOME`) and every call is refused with `KILLED` until you delete it.
-- **Fail closed.** A policy with an unknown key, a wrong type or invalid TOML stops the server from starting. An agent never runs without the limits you wrote down because of a typo.
+- **Fail closed.** A policy with an unknown key, an unknown tool name, a wrong type or invalid TOML stops the server from starting. An agent never runs without the limits you wrote down because of a typo.
 
 ## Autonomous agents
 
@@ -97,11 +100,12 @@ uvx agent-wire-cli audit export > audit-export.jsonl
 
 - `verify` exits 1 and says which line broke. Copy `audit.pub` somewhere the server's host cannot write and verify against it with `--public-key`, so someone who owns the server cannot re-sign a rewritten log.
 - Truncating the end of the log is only detectable by comparing the last `seq` with an earlier export or your SIEM copy. Ship lines off the host as they are written.
-- Run one server process per `WIRE_HOME`; two servers sharing one home would interleave the chain.
+- Servers that share a `WIRE_HOME` take turns writing, so the chain stays whole. A line cut short by a crash stops the next start with an explanation.
 
 ## Limits to plan around
 
 - Budgets reset on restart, and the audit log has no external write-once store.
+- At most eight `wire_run` scripts run at once; further ones are refused until one ends. There are no per-caller budgets: one caller can use up the shared one.
 - Remote mode serves public pages only. Intranet or login-only content is out of scope by design.
 - The static token is shared; use OAuth when you need per-person audit and scopes.
 - agent-wire reports what it blocked and what it stripped. It does not make a model safe to give untrusted input to; keep the agent's own permissions narrow.
