@@ -1,7 +1,8 @@
 """Turn results.jsonl into Markdown tables: python benchmarks/report.py OUT_DIR
 
 A read that failed counts as a failure, keeps none of the facts, and is left out of the token and
-speed figures. Every table says how many reads it covers.
+speed figures. Every table says how many reads it covers. Reads that ran into an anonymous quota this
+benchmark had used up itself are left out for every tool, and counted under "Not counted".
 """
 
 import json
@@ -33,9 +34,17 @@ def kept(rows: list[dict], key: str = "facts", of: int | None = None) -> float:
     return 100 * sum(r[key] for r in rows if not r["error"]) / total if total else 0
 
 
+def over_quota(r: dict) -> bool:
+    """GitHub's API gives 60 anonymous requests an hour; Jina blocks the address with a 401."""
+    if r["tool"].startswith("agent-wire"):
+        return bool(r["error"]) and r["page"].startswith("GitHub ")
+    return r["tool"] == "Jina Reader" and r["error"] == "HTTP 401"
+
+
 def main() -> None:
     lines = (Path(sys.argv[1]) / "results.jsonl").read_text(encoding="utf-8").splitlines()
-    rows = [json.loads(line) for line in lines]
+    every = [json.loads(line) for line in lines]
+    rows = [r for r in every if not over_quota(r)]
     whole = [r for r in rows if not r["ask"]]
     tools = list(dict.fromkeys(r["tool"] for r in sorted(whole, key=lambda r: r["tool"])))
     pages = list(dict.fromkeys(r["page"] for r in whole))
@@ -47,12 +56,15 @@ def main() -> None:
     shared = [p for p in scored if all(good[p, t] for t in tools)]
 
     print("## All pages\n")
-    print("| Tool | Reads | Failed | Tokens mean | median | p90 | ms mean | median | p90 |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print(
+        "| Tool | Reads | Failed | Not counted | Tokens mean | median | p90 | ms mean | median | p90 |"
+    )
+    print("|---|---|---|---|---|---|---|---|---|---|")
     for t in tools:
         mine = [r for r in whole if r["tool"] == t]
         ok = [r for r in mine if not r["error"]]
-        print(f"| {t} | {len(mine)} | {len(mine) - len(ok)} | {spread([r['tokens'] for r in ok])} "
+        out = sum(r["tool"] == t and not r["ask"] and over_quota(r) for r in every)
+        print(f"| {t} | {len(mine)} | {len(mine) - len(ok)} | {out} | {spread([r['tokens'] for r in ok])} "
               f"| {spread([r['ms'] for r in ok])} |")  # fmt: skip
 
     for title, names in (("All pages with facts (a failed read keeps none)", scored),
