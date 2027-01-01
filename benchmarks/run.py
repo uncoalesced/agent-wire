@@ -66,6 +66,8 @@ def plain(url: str) -> dict:
     out = get(url)
     if not out["error"] and "just a moment" in out["text"][:3000].lower():
         out["error"] = "challenge page"
+    elif not out["error"] and len(plain_words(_TAGS.sub(" ", out["text"])).split()) < 20:
+        out["error"] = "no text (bot check)"  # HTTP 200, but only a script
     return out
 
 
@@ -95,7 +97,7 @@ def wire(version: str, python: str, url: str, home: Path, *ask: str) -> dict:
     out = json.loads(done.stdout)
     if out.pop("version") != version:
         raise SystemExit(f"{python} has another agent-wire than {version}")
-    out["error"] = out["text"][:200] if out["text"].startswith("[WIRE | error") else ""
+    out["error"] = out["text"][:500] if out["text"].startswith("[WIRE | error") else ""
     return out
 
 
