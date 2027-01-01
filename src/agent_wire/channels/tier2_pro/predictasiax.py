@@ -1,7 +1,9 @@
 # Engineered by uncoalesced
 """PredictAsiaX prediction markets (public REST API, opt-in, anonymous read-only)."""
 
-from urllib.parse import quote, urlsplit
+import asyncio
+import math
+from urllib.parse import parse_qs, quote, urlsplit
 
 from agent_wire import __version__
 from agent_wire.auth.rate_limiter import RateLimiter
@@ -22,9 +24,10 @@ _LIMITER = RateLimiter(interval=0.11, jitter=(0.0, 0.02))
 
 def _usd(value) -> float:
     try:
-        return float(value) if value not in (None, "") else 0.0
+        amount = float(value)
     except (ValueError, TypeError):
         return 0.0
+    return amount if math.isfinite(amount) else 0.0
 
 
 def _fmt_usd(amount: float) -> str:
@@ -42,7 +45,7 @@ def _fmt_prices(prices: dict | None) -> str:
             parts.append(
                 f"{label} {round(float(raw) * 100)}%" if raw is not None else f"{label} n/a"
             )
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             parts.append(f"{label} n/a")
     return " · ".join(parts)
 
@@ -87,33 +90,30 @@ def market_hit(market: dict) -> WireSearchHit:
         title=market.get("title") or market.get("question") or "",
         snippet=market_summary(market),
         source="predictasiax",
-        rank_score=vol,
-        timestamp=ts(market.get("created_at_ms")),
+        rank_score=vol,  # undated: a market is live until it closes, however old it is
         engagement={"volume": int(vol), "open_interest": int(oi)},
     )
 
 
 def _markets_from(payload) -> list[dict]:
-    if not isinstance(payload, dict):
-        return []
-    data = payload.get("data")
-    if isinstance(data, dict) and isinstance(data.get("markets"), list):
-        return [m for m in data["markets"] if isinstance(m, dict)]
-    return []
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict) or not isinstance(data.get("markets"), list):
+        raise WireFetchError("predictasiax: the API answered in an unknown form")
+    return [m for m in data["markets"] if isinstance(m, dict)]
 
 
-def _resolution_source(market: dict, resolution: dict | None) -> str:
-    res = (
-        resolution.get("data")
-        if isinstance(resolution, dict) and isinstance(resolution.get("data"), dict)
-        else (resolution if isinstance(resolution, dict) else {})
-    )
+def _resolution_data(payload) -> dict:
+    data = payload.get("data", payload) if isinstance(payload, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def _resolution_source(market: dict, res: dict, fetched: bool) -> str:
     for obj in (res, market):
         for key in ("resolution_source", "primary_source_url", "oracle_source", "source_name"):
             val = obj.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-    return "resolution source not stated"
+    return "resolution source not stated" if fetched else "could not be fetched"
 
 
 def _feed_item(market: dict) -> dict:
@@ -164,7 +164,8 @@ class PredictAsiaXChannel(Channel):
     async def read(self, url, *, query=None, section=None, include_comments=True):
         parts = [p for p in urlsplit(url).path.split("/") if p]
         if not parts or parts == ["all-markets"]:
-            return await self.feed("trending")
+            q = parse_qs(urlsplit(url).query).get("q", ["trending"])[0]
+            return await self.feed(q)
         if len(parts) >= 3 and parts[0] == "v1" and parts[1] == "markets":
             market_id = parts[2]
         elif len(parts) >= 2 and parts[0] in ("market", "markets"):
@@ -172,29 +173,23 @@ class PredictAsiaXChannel(Channel):
         else:
             raise WireUnsupported("predictasiax: only /market/<id> URLs and the front page")
 
-        data, f = await self._api(f"/markets?q={quote(market_id)}&limit=10")
+        (data, f), resolution = await asyncio.gather(
+            self._api(f"/markets?q={quote(market_id)}&limit=10"),
+            self.optional(self._api(f"/markets/{quote(market_id)}/resolution")),
+        )
         markets = _markets_from(data)
         market = next((m for m in markets if str(m.get("id") or "") == market_id), None)
         if market is None:
             raise WireUnsupported(f"predictasiax: no market {market_id!r}")
 
-        try:
-            resolution, _ = await self._api(f"/markets/{quote(market_id)}/resolution")
-        except WireFetchError:
-            resolution = None
-
-        res_data = (
-            resolution.get("data")
-            if isinstance(resolution, dict) and isinstance(resolution.get("data"), dict)
-            else (resolution if isinstance(resolution, dict) else {})
-        )
+        res_data = _resolution_data(resolution[0]) if resolution else {}
         res_status = res_data.get("status") or market.get("status") or "unknown"
         settled = ts(
             res_data.get("settled_at_ms")
             or res_data.get("settlement_time_ms")
             or res_data.get("settled_at")
         )
-        res_source = _resolution_source(market, resolution)
+        res_source = _resolution_source(market, res_data, resolution is not None)
 
         vol = _usd(market.get("volume_usd"))
         oi = _usd(market.get("open_interest_usd"))
