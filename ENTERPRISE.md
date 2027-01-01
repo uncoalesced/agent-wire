@@ -88,11 +88,11 @@ A blocked URL returns the usual blocked-request error naming the policy reason. 
 With `audit = true` (or `--autonomous`), each tool call (all but the read-only `wire_status`) appends one line to `WIRE_HOME/audit.jsonl`:
 
 ```json
-{"seq":7,"ts":"2026-11-21T12:00:00.000+00:00","prev":"<sha256 of line 6>","tool":"wire_read","caller":"alice","decision":"allowed","code":"","call":"<hash of arguments>","ms":412,"bytes":3120,"hosts":["github.com"],"sig":"<ed25519>"}
+{"seq":7,"ts":"2026-11-21T12:00:00.000+00:00","prev":"<sha256 of line 6>","tool":"wire_read","caller":"alice","decision":"allowed","code":"","call":"<hash of arguments>","ms":412,"bytes":3120,"hosts":["github.com"],"sig":"<ed25519 + ml-dsa-65>"}
 ```
 
 - It records the tool, the caller (the OAuth `sub`, `static-token`, or `local`), the decision (`allowed`; `denied` by policy; `error` when the call was blocked or failed and returned an error line), the hosts reached, timing and size. It does not record URL paths, query strings, search text, page content or secrets; arguments appear only as a short hash, enough to correlate repeats.
-- Every line is signed with an Ed25519 key kept in `WIRE_HOME` (protected by Windows DPAPI on Windows, a 0600 file elsewhere) and carries the hash of the line before it. Editing, removing, reordering or forging a line is detected:
+- Every line is signed twice, with Ed25519 and with the post-quantum ML-DSA-65 (about 4.8 KB a line), and both must hold. The keys are kept in `WIRE_HOME` (protected by Windows DPAPI on Windows, a 0600 file elsewhere). Each line also carries the hash of the line before it. Editing, removing, reordering or forging a line is detected:
 
 ```bash
 uvx agent-wire-cli audit verify
@@ -108,5 +108,6 @@ uvx agent-wire-cli audit export > audit-export.jsonl
 - Budgets reset on restart, and the audit log has no external write-once store.
 - At most eight `wire_run` scripts run at once; further ones are refused until one ends. There are no per-caller budgets: one caller can use up the shared one.
 - Remote mode serves public pages only. Intranet or login-only content is out of scope by design.
+- Key exchange with sites is post-quantum where the site supports it; `WIRE_PQ_ONLY=1` refuses the rest. The proxy or tunnel in front of remote mode needs its own support. See [POST_QUANTUM.md](POST_QUANTUM.md).
 - The static token is shared; use OAuth when you need per-person audit and scopes.
 - agent-wire reports what it blocked and what it stripped. It does not make a model safe to give untrusted input to; keep the agent's own permissions narrow.

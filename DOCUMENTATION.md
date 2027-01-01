@@ -51,6 +51,7 @@ A saved login is sent only to its own site, only on GET or HEAD requests, never 
 | `WIRE_SEARXNG_URL`, `EXA_API_KEY` | Extra web search engines. |
 | `WIRE_TRANSCRIBE=1` (+ `WIRE_TRANSCRIBE_API_KEY`, `_URL`, `_MODEL`) | Podcast transcription, locally or through an OpenAI-compatible API. Setting `WIRE_TRANSCRIBE_API_KEY` alone also turns it on; `WIRE_TRANSCRIBE=0` turns it off. |
 | `WIRE_ALLOW_PRIVATE=1` | Let reads reach private and internal addresses. Off by default. |
+| `WIRE_PQ_ONLY=1` | Refuse any site that doesn't support post-quantum key exchange, instead of falling back to today's standard. See [POST_QUANTUM.md](POST_QUANTUM.md). |
 | `WIRE_TOKEN` | Bearer token for `wire serve --remote`, 16 characters or more. |
 | `WIRE_MAX_BODY_MB` (20), `WIRE_FETCH_TIMEOUT_S` (45), `WIRE_BROWSER_SLOTS` (2) | Largest page, longest wait for one page, stage 4 browsers open at once. |
 | `WIRE_RESEARCH_KEEP` (500) | Saved research runs to keep. Runs older than 180 days are dropped either way. |

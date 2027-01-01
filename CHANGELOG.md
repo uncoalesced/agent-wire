@@ -18,6 +18,7 @@ A full audit of the code, and the fixes for what it found. Several affect securi
 - **Remote mode.** `wire serve --remote` for hosted clients: anonymous only (no `wire_me`, empty vault, private addresses refused, none of the operator's keys, no headless browser), a bearer token or OAuth required off loopback, `Host` and `Origin` checks, and nothing shared between callers, site cookies included.
 - **Clients.** `--client kiro`, `--client copilot` (VS Code), `--client copilot-cli`, and connector values for `--client chatgpt`, `gemini-enterprise` and `copilot-enterprise`.
 - **Enterprise controls** (see ENTERPRISE.md): `policy.toml` (domain allow and deny on every request and redirect hop, disabled tools, call and byte budgets, loop stop, kill switch), a signed hash-chained audit log with `wire audit verify|export`, OAuth JWT validation with scopes, and `--autonomous` for unattended agents. Denials carry stable codes. Policy, scopes and budgets also hold inside `wire_run` scripts.
+- **Post-quantum protection** (see POST_QUANTUM.md): every connection offers hybrid key exchange (X25519MLKEM768), `WIRE_PQ_ONLY=1` refuses sites without it, audit log lines are signed with Ed25519 and ML-DSA-65, and OAuth tokens signed with ML-DSA are accepted. `wire selftest --live --only tls` shows what a server sees.
 - **PredictAsiaX channel**, for prediction markets about Asia. Research uses it only when you name it.
 
 ### Security

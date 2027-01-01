@@ -710,6 +710,10 @@ A page that only quotes "ignore previous instructions" in plain view doesn't rai
 
 Logins you add with `wire auth login <site>` live in an AES-GCM vault whose key is protected by Windows DPAPI, or by a 0600 key file on macOS and Linux.
 
+### Post-quantum protection
+
+Encrypted traffic recorded today could be opened by a quantum computer years from now. Every connection agent-wire makes offers X25519MLKEM768, the hybrid key exchange current browsers use; 37 of the 47 sites we tested accept it, and `WIRE_PQ_ONLY=1` refuses the rest. Saved logins use AES-256, and the enterprise audit log is signed with ML-DSA-65 as well as Ed25519. Website certificates and release signatures are not post-quantum yet, for anyone. [POST_QUANTUM.md](POST_QUANTUM.md) has the details, the limits, and how to check it yourself.
+
 ### Supply chain
 
 A lot of recent malware has arrived through package registries: a hijacked npm package, or a post-install script that runs the moment you install something. Here is what agent-wire pulls in and how it gets to you, as of a scan on 2027-01-01.
@@ -766,6 +770,7 @@ Everything works without configuration. These are optional:
 | `WIRE_SEARXNG_URL`, `EXA_API_KEY` | Extra web search engines. |
 | `WIRE_TRANSCRIBE=1` | Transcribe podcast audio, either locally with `agent-wire-cli[local-whisper]` or through an OpenAI-compatible API (`WIRE_TRANSCRIBE_API_KEY`, `WIRE_TRANSCRIBE_URL`, `WIRE_TRANSCRIBE_MODEL`). The API route uploads the audio, so it's opt-in: setting `WIRE_TRANSCRIBE_API_KEY` counts as opting in, and `WIRE_TRANSCRIBE=0` turns it off. |
 | `WIRE_ALLOW_PRIVATE=1` | Let reads reach private and internal addresses (localhost, LAN, link-local, `fd00::/8`). Off by default, so a prompt-injected page or script can't point agent-wire at your router or a cloud metadata endpoint. Set it only to read your own intranet. Your `WIRE_SEARXNG_URL`, transcription URL and watch webhooks are always allowed. |
+| `WIRE_PQ_ONLY=1` | Refuse any site that doesn't support post-quantum key exchange, instead of falling back to today's standard. See [POST_QUANTUM.md](POST_QUANTUM.md). |
 | `WIRE_TOKEN` | The bearer token for `wire serve --remote` (16 characters or more). |
 | `WIRE_MAX_BODY_MB`, `WIRE_FETCH_TIMEOUT_S`, `WIRE_BROWSER_SLOTS` | Largest page (20 MB), longest wait for one page (45 seconds) and stage 4 browsers open at once (2). |
 | `WIRE_RESEARCH_KEEP` | How many saved research runs to keep (500). |
