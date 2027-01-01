@@ -1,6 +1,9 @@
 """Files that grow, configs we merge into, and the self-test on a fresh machine."""
 
+import asyncio
 import json
+import sqlite3
+import threading
 import time
 import tomllib
 
@@ -8,6 +11,7 @@ import pytest
 from test_installer import dirs, entry_of, install  # noqa: F401 - dirs is a fixture
 
 from agent_wire import selftest as st
+from agent_wire.auth.rate_limiter import RateLimiter
 from agent_wire.cache import sqlite_ledger
 from agent_wire.channels import MODULES
 from agent_wire.compression import bm25_slicer
@@ -50,6 +54,24 @@ def test_when_every_alert_is_old_the_last_one_anchors_the_next(tmp_path):
     led.add_many([alert(KEEP_DAYS + 2), alert(KEEP_DAYS + 1)])
     led.add(alert(KEEP_DAYS + 1))
     assert [r["id"] for r in led.after(0)] == [3] and led.verify() == (True, None)
+
+
+def test_a_database_another_server_is_opening_is_waited_for(tmp_path):
+    path = tmp_path / "c.db"
+    other = sqlite3.connect(path, check_same_thread=False)
+    other.execute("BEGIN EXCLUSIVE")
+    threading.Timer(0.3, other.rollback).start()
+    sqlite_ledger.open_wal(path, timeout=0).close()
+
+
+def test_pacing_works_from_any_event_loop():
+    limiter = RateLimiter(interval=0.01, jitter=(0, 0))
+
+    async def burst():
+        await asyncio.gather(*(limiter.wait("x.com") for _ in range(3)))
+
+    asyncio.run(burst())
+    asyncio.run(burst())
 
 
 # ---- installers ----------------------------------------------------------------------------------
