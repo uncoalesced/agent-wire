@@ -96,9 +96,10 @@ def ts(value) -> datetime | None:
             v = float(value)
             return datetime.fromtimestamp(v / 1000 if v > 1e11 else v, UTC)
         try:
-            return datetime.fromisoformat(str(value))
+            when = datetime.fromisoformat(str(value))
         except ValueError:
-            return parsedate_to_datetime(str(value))
+            when = parsedate_to_datetime(str(value))
+        return when if when.tzinfo else when.replace(tzinfo=UTC)
     except (TypeError, ValueError, OSError, OverflowError):
         return None
 
@@ -113,7 +114,10 @@ def relative_ts(text: str | None, now: datetime | None = None) -> datetime | Non
     m = _REL.search(text or "")
     if not m:
         return None
-    return (now or datetime.now(UTC)) - timedelta(seconds=int(m[1]) * _REL_S[m[2].lower()])
+    try:
+        return (now or datetime.now(UTC)) - timedelta(seconds=int(m[1]) * _REL_S[m[2].lower()])
+    except (OverflowError, ValueError):  # "3000 years ago"
+        return None
 
 
 # Filler words dropped when a query is turned into tags / subreddit names.
@@ -154,7 +158,10 @@ def compact_count(text: str | int | None) -> int:
     m = re.search(r"([\d.,]+)\s*([KMB万亿])?", str(text), re.IGNORECASE)
     if not m:
         return 0
-    num = float(m[1].replace(",", "")) if m[1].replace(",", "").replace(".", "").isdigit() else 0
+    digits = m[1].replace(",", "")
+    if digits.count(".") > 1:  # 1.234.567: dots are separators
+        digits = digits.replace(".", "")
+    num = float(digits) if digits.replace(".", "").isdecimal() else 0
     mult = {"K": 1e3, "M": 1e6, "B": 1e9, "万": 1e4, "亿": 1e8}.get((m[2] or "").upper(), 1)
     return int(num * mult)
 
@@ -175,7 +182,10 @@ def html_to_markdown(html: str, *, links: bool = True) -> str:
         return ""
     tree = LexborHTMLParser(clean_html(html))
     root = tree.body or tree.root
-    out = _md(root, links) if root else ""
+    try:
+        out = _md(root, links) if root else ""
+    except RecursionError:  # thousands of nested tags: plain text beats losing the page
+        out = root.text(separator="\n")
     return _BLANKS.sub("\n\n", "\n".join(ln.rstrip() for ln in out.splitlines())).strip()
 
 
@@ -184,9 +194,7 @@ def _md(node, links: bool) -> str:
     for child in node.iter(include_text=True):
         tag = child.tag
         if tag == "-text":
-            parts.append(
-                _WS.sub(" ", htmllib.unescape(child.text_content or "")).replace("\n", " ")
-            )
+            parts.append(_WS.sub(" ", child.text_content or "").replace("\n", " "))
         elif tag in _SKIP or tag.startswith("-"):
             continue
         elif tag == "pre":
