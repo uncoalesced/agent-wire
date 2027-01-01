@@ -12,7 +12,7 @@ import secrets
 import time
 from collections import Counter
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 T0, T1, T2 = 0, 1, 2  # info (counted only), alert, high
@@ -84,9 +84,6 @@ class Alert:
     bytes_removed: int = 0
     session_id: str = SESSION_ID
     ts: float = field(default_factory=time.time)
-
-    def as_row(self) -> dict:
-        return asdict(self)
 
 
 class Recorder:
