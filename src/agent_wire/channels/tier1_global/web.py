@@ -56,7 +56,9 @@ def extract_article(html: str) -> tuple[str, dict]:
         include_images=False,
         favor_recall=True,
     )
-    meta = trafilatura.extract_metadata(cleaned)
+    # Only dates the page marks up. Guessing one from the text tries 200 languages: seconds, for a
+    # date that is usually today's.
+    meta = trafilatura.extract_metadata(cleaned, extensive=False)
     info = {
         "title": getattr(meta, "title", None),
         "author": getattr(meta, "author", None),
