@@ -7,15 +7,18 @@ from agent_wire.firewall.outbound_privacy import loads
 
 _TIME = r"(?:\d+:)?\d{1,2}:\d{2}[.,]\d{3}"
 _CUE = re.compile(rf"^({_TIME})\s*-->\s*({_TIME})")
-_INLINE_TAG = re.compile(r"<[^>]+>")
+_INLINE_TAG = re.compile(r"<[^<>]+>")
+# start= is in seconds (timedtext), t= in milliseconds (srv3).
 _XML_CUE = re.compile(
-    r'<(?:text|p)\b[^>]*?\b(?:start|t)="([\d.]+)"[^>]*>(.*?)</(?:text|p)>', re.DOTALL
+    r'<(?:text|p)\b[^<>]*?\b(start|t)="(\d+(?:\.\d+)?)"[^<>]*>'
+    r"((?:[^<]|<(?!/?(?:text|p)\b))*)</(?:text|p)>"
 )
 _SENTENCE_END = re.compile(r"[.!?。！？…]$")
 CHAPTER_LINE = re.compile(r"^\s*((?:\d{1,2}:)?\d{1,2}:\d{2})\s*[-–—:]?\s+(.+?)\s*$")
 
 GAP_BREAK_S = 2.5
 PARAGRAPH_CHARS = 600
+PARAGRAPH_MAX = 2000  # auto-captions have no punctuation to break at
 
 
 def _seconds(stamp: str) -> float:
@@ -34,8 +37,8 @@ def parse_captions(raw: str | bytes) -> list[tuple[float, str]]:
                 segs.append((ev.get("tStartMs", 0) / 1000, line))
         return _clean(segs)
     if text.startswith("<"):
-        return _clean([(float(t) / (1000 if "." not in t and float(t) > 1e4 else 1), body)
-                       for t, body in _XML_CUE.findall(text)])  # fmt: skip
+        return _clean([(float(at) / (1000 if unit == "t" else 1), body)
+                       for unit, at, body in _XML_CUE.findall(text)])  # fmt: skip
     segs, start, buf = [], None, []
     for line in text.splitlines():
         if m := _CUE.match(line.strip()):
@@ -57,6 +60,12 @@ def _plain(body: str) -> str:
     return " ".join(html.unescape(html.unescape(_INLINE_TAG.sub("", body))).split())
 
 
+def _splits_word(before: str, after: str) -> bool:
+    """Cutting between these two would cut an ASCII word in half."""
+    a, b = before[-1:], after[:1]
+    return a.isascii() and b.isascii() and a.isalnum() and b.isalnum()
+
+
 def _clean(segs: list[tuple[float, str]]) -> list[tuple[float, str]]:
     """Strip markup and drop the rolling-caption repeats auto-captions produce."""
     out: list[tuple[float, str]] = []
@@ -65,9 +74,9 @@ def _clean(segs: list[tuple[float, str]]) -> list[tuple[float, str]]:
         line = _plain(body)
         if not line or line == last:
             continue
-        if last and line.startswith(last):  # rolling cue: keep only the new tail
-            line = line[len(last) :].strip()
-        elif last and last.endswith(line):
+        if last and line.startswith(last) and not _splits_word(last, line[len(last) :]):
+            line = line[len(last) :].strip()  # rolling cue: keep only the new tail
+        elif last and last.endswith(line) and not _splits_word(last[: -len(line)], line):
             continue
         if line:
             out.append((start, line))
@@ -82,20 +91,21 @@ def parse_chapters(description: str) -> list[tuple[float, str]]:
 
 
 def to_paragraphs(segs: list[tuple[float, str]], chapters: list[tuple[float, str]] = ()) -> str:
-    out, para, prev_end = [], [], None
+    out, para, size, prev_end = [], [], 0, None
     pending = list(chapters)
     for start, line in segs:
         while pending and start >= pending[0][0]:
             if para:
                 out.append(" ".join(para))
-                para = []
+                para, size = [], 0
             out.append(f"## {pending.pop(0)[1]}")
         gap = prev_end is not None and start - prev_end > GAP_BREAK_S
-        long = sum(len(p) for p in para) > PARAGRAPH_CHARS and _SENTENCE_END.search(para[-1])
+        long = size > PARAGRAPH_MAX or (size > PARAGRAPH_CHARS and _SENTENCE_END.search(para[-1]))
         if para and (gap or long):
             out.append(" ".join(para))
-            para = []
+            para, size = [], 0
         para.append(line)
+        size += len(line)
         prev_end = start
     if para:
         out.append(" ".join(para))
