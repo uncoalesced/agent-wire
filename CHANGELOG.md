@@ -49,6 +49,7 @@ A full audit of the code, and the fixes for what it found. Several affect securi
 - **`wire selftest`** passes on a brand-new install, and `--only live` without `--live` is an error.
 
 ### Faster
+- Measured against 0.2.5 on 2027-01-01 (16 pages, 5 cold runs each): a read takes 0.88 s on average instead of 1.25 s, with the same number of tokens. Loading the server takes less than half the time (3.3 s instead of 7.3 s, 6 runs). The README has the full tables.
 - Connections to a site are reused. During this release's development the new address checks had cost a fresh connection per request; five reads of one host use one connection again.
 - Responses that are not needed are dropped instead of downloaded to the end.
 - Independent requests go out together: a question and its answers, a video and its comments, a quote and its news, and the deep reads, link checks and library lookup in research.
