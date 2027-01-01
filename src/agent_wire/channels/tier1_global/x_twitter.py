@@ -1,16 +1,16 @@
 """X / Twitter: zero-cookie single posts (fxtwitter, vxtwitter, syndication); GraphQL for the rest."""
 
 import asyncio
+import json
 import math
 import re
 from urllib.parse import quote, unquote, urlsplit
 
-import orjson
 from selectolax.lexbor import LexborHTMLParser
 
 from agent_wire.channels.base import Channel, WireUnsupported, listing, ts
 from agent_wire.engine.waterfall import WireFetchError
-from agent_wire.firewall.outbound_privacy import parse_json
+from agent_wire.firewall.outbound_privacy import loads, parse_json
 from agent_wire.models import WireComment, WireSearchHit
 
 # The public web-app bearer token embedded in X's own JavaScript (not a user secret).
@@ -150,11 +150,16 @@ def tweet_items(tweets: list[dict]) -> list[dict]:
              "snippet": t["text"] if len(t["text"]) > 120 else ""} for t in tweets]  # fmt: skip
 
 
+def _q(obj) -> str:
+    """Compact JSON as a query value, the way X's own client writes it."""
+    return quote(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
+
+
 def parse_syndication_timeline(html: str) -> list[dict]:
     node = LexborHTMLParser(html).css_first("script#__NEXT_DATA__")
     if not node:
         return []
-    data = orjson.loads(node.text())
+    data = loads(node.text())
     entries = data.get("props", {}).get("pageProps", {}).get("timeline", {}).get("entries", [])
     out = []
     for e in entries:
@@ -279,8 +284,8 @@ class XChannel(Channel):
             headers["x-guest-token"] = await self._guest_token()
         features = dict(FEATURES)
         for _ in range(3):  # X lists any newly-required feature flags in a 400; add them and retry
-            url = (f"https://x.com/i/api/graphql/{qid}/{op}?variables={quote(orjson.dumps(variables).decode())}"
-                   f"&features={quote(orjson.dumps(features).decode())}")  # fmt: skip
+            url = (f"https://x.com/i/api/graphql/{qid}/{op}?variables={_q(variables)}"
+                   f"&features={_q(features)}")  # fmt: skip
             f = await self.ctx.pool.get(url, headers=headers, cookies=cookies, impersonate="chrome")
             data = parse_json(f.content) if f.content.strip().startswith(b"{") else {}
             missing = [
