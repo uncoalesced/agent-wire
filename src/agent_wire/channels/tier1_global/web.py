@@ -74,7 +74,7 @@ class WebChannel(Channel):
         f = await self.fetch(url)
         ctype = f.content_type
         if is_feed(ctype, f.content):
-            return self.ctx.channel("rss").document(f, url)
+            return await asyncio.to_thread(self.ctx.channel("rss").document, f, url)
         anchor = section or urlsplit(url).fragment or None
         if ctype.startswith(_TEXT_TYPES) or (not ctype and not f.content.lstrip().startswith(b"<")):
             if b"\0" in f.content[:8192]:  # binary mislabelled as text
