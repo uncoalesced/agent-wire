@@ -11,9 +11,11 @@ import ipaddress
 import os
 import re
 import socket
-from urllib.parse import unquote, urlsplit
+import unicodedata
+from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.request import getproxies_environment, proxy_bypass_environment
 
-from agent_wire.engine.errors import WireBlockedError
+from agent_wire.engine.errors import WireBlockedError, WireDNSError
 from agent_wire.shield import events as ev
 
 ALLOW_ENV = "WIRE_ALLOW_PRIVATE"
@@ -85,6 +87,31 @@ def _private(url: str, ip: IP | None = None) -> WireBlockedError:
     )
 
 
+def ascii_host(host: str) -> str:
+    """A host in punycode. Full-width and ideographic spellings fold to the plain name."""
+    if host.isascii():
+        return host
+    labels = unicodedata.normalize("NFKC", host).lower().replace("\u3002", ".").split(".")
+    return ".".join(
+        x if x.isascii() else "xn--" + x.encode("punycode").decode("ascii") for x in labels
+    )
+
+
+def ascii_url(url: str) -> str:
+    """The URL with its host in punycode, so the guard, the policy, DNS and curl see one name."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if host.isascii():
+        return url
+    try:
+        name = ascii_host(host)
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:  # UnicodeError included
+        raise WireBlockedError(f"{url}: blocked: malformed URL") from None
+    userinfo, at, _ = parts.netloc.rpartition("@")
+    return urlunsplit(parts._replace(netloc=f"{userinfo}{at}{name}{port}"))
+
+
 _url_policy = None  # an operator's allow/deny gate (enterprise.governor), run on every checked URL
 
 
@@ -93,14 +120,21 @@ def set_url_policy(gate) -> None:
     _url_policy = gate
 
 
+def check_policy(url: str) -> None:
+    """The operator's gate alone, for endpoints the user configured, which may be private."""
+    if _url_policy is not None:
+        _url_policy(ascii_url(url))
+
+
 def check_url(url: str) -> None:
     """Raise WireBlockedError for a non-http(s) URL or a host that is plainly private. No DNS."""
     try:
+        url = ascii_url(url)
         parts = urlsplit(url)
     except ValueError:
         raise WireBlockedError(f"{url}: blocked: malformed URL") from None
     if parts.scheme.lower() not in SCHEMES:
-        ev.record("outbound", "non-web-scheme", ev.T2, f"{parts.scheme or 'schemeless'}: URL",
+        ev.record("outbound", "non-web-scheme", ev.T2, "not an http(s) address",
                   ev.REFUSED, url=url)  # fmt: skip
         raise WireBlockedError(f"{url}: blocked: only http(s) URLs are read")
     host = parts.hostname
@@ -125,15 +159,24 @@ async def _resolve(host: str, port: int) -> list[str]:
     return [info[4][0] for info in infos]
 
 
+def _proxied(scheme: str, host: str) -> bool:
+    """Whether curl hands this host to a proxy, so that the proxy and not curl looks it up."""
+    env = getproxies_environment()
+    # curl reads http_proxy in lower case only; where that matters, HTTP_PROXY does not count
+    own = os.environ.get("http_proxy") if scheme == "http" else env.get(scheme)
+    return bool(own or env.get("all")) and not proxy_bypass_environment(host, env)
+
+
 async def check_resolved(url: str) -> str | None:
     """`check_url`, then refuse if any address the host resolves to is private.
 
     Returns a curl `resolve` entry ("host:port:ip,...") pinning the connection to the addresses
     just validated, so a DNS-rebinding server cannot answer differently when curl connects. None
-    when there is nothing to pin (literal IP, private access allowed, or an unresolvable name:
-    the request itself fails).
+    when there is nothing to pin (literal IP, or private access allowed). A name that does not
+    resolve raises WireDNSError, unless a proxy is configured: there the proxy does the lookup.
     """
     check_url(url)
+    url = ascii_url(url)
     if private_allowed():
         return None
     parts = urlsplit(url)
@@ -147,13 +190,15 @@ async def check_resolved(url: str) -> str | None:
     try:
         addresses = await _resolve(host, port)
     except (OSError, UnicodeError):
-        return None
+        if _proxied(parts.scheme.lower(), host):
+            return None
+        raise WireDNSError(f"{host}: the name does not resolve") from None
     ips = []
     for address in addresses:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
         if is_blocked_ip(ip):
             raise _private(url, ip)
         ips.append(f"[{ip}]" if ip.version == 6 else str(ip))
-    if not ips or not host.isascii():
-        return None
+    if not ips:
+        raise WireDNSError(f"{host}: the name does not resolve")
     return f"{host}:{port}:{','.join(dict.fromkeys(ips))}"

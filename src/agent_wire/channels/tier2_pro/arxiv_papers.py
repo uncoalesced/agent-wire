@@ -2,11 +2,12 @@
 
 import asyncio
 import re
-from datetime import UTC
+from datetime import UTC, datetime
 from urllib.parse import quote, urlsplit
 
 import defusedxml.ElementTree as ET  # untrusted feeds: no entity expansion, no DTDs
 from curl_cffi.requests.exceptions import RequestException
+from selectolax.lexbor import LexborHTMLParser
 
 from agent_wire.channels.base import Channel, WireUnsupported, listing, ts
 from agent_wire.channels.tier1_global.web import extract_article
@@ -32,11 +33,10 @@ def openalex_hit(w: dict) -> WireSearchHit | None:
     if not url:
         return None
     authors = [(a.get("author") or {}).get("display_name") for a in w.get("authorships") or []]
-    when = ts(w.get("publication_date"))  # a bare date parses naive
     return WireSearchHit(
         url=url.replace("http://", "https://"), title=w.get("title") or "", source="arxiv",
         snippet=_abstract(w.get("abstract_inverted_index"))[:300],
-        timestamp=when.replace(tzinfo=UTC) if when and when.tzinfo is None else when,
+        timestamp=ts(w.get("publication_date")),
         author=", ".join(a for a in authors[:3] if a) or None,
         engagement={"citations": w.get("cited_by_count") or 0},
     )  # fmt: skip
@@ -51,10 +51,6 @@ def _words(node) -> str:
 
 def parse_search_html(html: str) -> list[WireSearchHit]:
     """arxiv.org/search results (used when the export API times out)."""
-    from datetime import UTC, datetime
-
-    from selectolax.lexbor import LexborHTMLParser
-
     hits = []
     for li in LexborHTMLParser(html).css("li.arxiv-result"):
         a = li.css_first("p.list-title a")
@@ -118,15 +114,26 @@ class ArxivChannel(Channel):
         pid = arxiv_id(url)
         if not pid:
             raise WireUnsupported("arxiv: expected an /abs/, /pdf/ or /html/ paper URL")
-        (abs_data, abs_f), meta, html_f = await asyncio.gather(
-            self._abs(pid), self._citations(pid), self._html(pid)
-        )
+        abstract = asyncio.create_task(self._abs(pid))
+        cited = asyncio.create_task(self._citations(pid))
+        try:
+            html_f = await self._html(pid)
+        except BaseException:  # cancelled: nobody will wait for these two any more
+            abstract.cancel()
+            cited.cancel()
+            raise
+        # With the full text in hand, the title page and citation counts are extras.
+        budget = EXPORT_BUDGET_S if html_f else None
+        abs_data, abs_f = await self.optional(asyncio.wait_for(abstract, budget), ({}, None))
+        meta = await self.optional(asyncio.wait_for(cited, budget), {})
         if html_f is None and abs_f is None:
             raise WireFetchError(f"arxiv: could not read {pid}")
+        if html_f is None and not abs_data:
+            raise WireUnsupported(f"arxiv: no paper {pid}")
         f = html_f or abs_f
-        body = ""
+        body, info = "", {}
         if html_f is not None:
-            body, _ = await asyncio.to_thread(extract_article, html_f.text)
+            body, info = await asyncio.to_thread(extract_article, html_f.text)
         if not body.strip() and abs_data:
             body = f"## Abstract\n{abs_data['summary']}\n\n_Full text not available as HTML; abstract only._"
         if section:
@@ -134,7 +141,7 @@ class ArxivChannel(Channel):
         if meta.get("tldr"):
             body = f"TL;DR: {meta['tldr']}\n\n{body}"
         return self.doc(
-            f, f"https://arxiv.org/abs/{pid}", title=abs_data.get("title") if abs_data else pid,
+            f, f"https://arxiv.org/abs/{pid}", title=abs_data.get("title") or info.get("title") or pid,
             author_handle=", ".join(abs_data.get("authors", [])[:6]) if abs_data else None,
             timestamp=abs_data.get("published") if abs_data else None, body=body,
             metadata={"arxiv": pid, "categories": ", ".join(abs_data.get("categories", [])[:4]) if abs_data else None,

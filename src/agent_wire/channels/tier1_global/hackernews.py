@@ -9,6 +9,7 @@ from agent_wire.channels.base import (
     WireUnsupported,
     html_to_markdown,
     listing,
+    on_host,
     tree_keep,
     ts,
 )
@@ -78,7 +79,7 @@ class HackerNewsChannel(Channel):
 
     async def read(self, url, *, query=None, section=None, include_comments=True):
         parts = urlsplit(url)
-        if (parts.hostname or "").endswith("lobste.rs"):
+        if on_host(url, "lobste.rs"):
             m = re.match(r"/s/(\w+)", parts.path)
             page = re.fullmatch(r"/?(hottest|newest|active|t/[\w,]+)?/?", parts.path)
             if not m and page:  # front page, newest, active or a tag: its JSON listing
@@ -92,7 +93,7 @@ class HackerNewsChannel(Channel):
             if not m:
                 return await self.ctx.channel("web").read(url, query=query, section=section)
             data, f = await self.fetch_json(f"https://lobste.rs/s/{m[1]}.json")
-            return self.doc(f, url, **parse_lobsters(data))
+            return self.doc(f, url, **await asyncio.to_thread(parse_lobsters, data))
         item_id = parse_qs(parts.query).get("id", [""])[0]
         if not item_id.isdigit():
             return await self.ctx.channel("web").read(url, query=query, section=section)

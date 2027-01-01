@@ -1,7 +1,8 @@
 """LinkedIn: public guest job pages and search; posts/profiles via public JSON-LD or a local session."""
 
+import asyncio
 import re
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
@@ -21,9 +22,10 @@ GUEST = "https://www.linkedin.com/jobs-guest/jobs/api"
 
 def job_id(url: str) -> str | None:
     p = urlsplit(url)
-    if m := re.search(r"/jobs/view/(?:[\w-]*?-)?(\d{6,})", p.path):
+    if m := re.search(r"/jobs/view/(?:[\w-]*?-)?([0-9]{6,20})", p.path):
         return m[1]
-    return parse_qs(p.query).get("currentJobId", [None])[0]
+    current = parse_qs(p.query).get("currentJobId", [""])[0]
+    return current if re.fullmatch(r"[0-9]{6,20}", current) else None
 
 
 def parse_job(html: str) -> dict:
@@ -116,8 +118,8 @@ class LinkedInChannel(Channel):
 
     async def read(self, url, *, query=None, section=None, include_comments=True):
         if jid := job_id(url):
-            f = await self.fetch(f"{GUEST}/jobPosting/{jid}", archive=False)
-            job = parse_job(f.text)
+            f = await self.fetch(f"{GUEST}/jobPosting/{jid}", archive=False, anonymous=True)
+            job = await asyncio.to_thread(parse_job, f.text)
             if not job["title"]:
                 raise WireUnsupported(f"linkedin job {jid} not found or expired")
             return self.doc(f, f"https://www.linkedin.com/jobs/view/{jid}", title=job["title"],
@@ -128,17 +130,19 @@ class LinkedInChannel(Channel):
         if segs[:1] == ["in"] and len(segs) > 1 and jar.get("JSESSIONID"):
             csrf = jar["JSESSIONID"].strip('"')
             f = await self.fetch(
-                f"https://www.linkedin.com/voyager/api/identity/profiles/{segs[1]}/profileView",
+                f"https://www.linkedin.com/voyager/api/identity/profiles/{quote(unquote(segs[1]), safe='')}/profileView",
                 headers={"csrf-token": csrf, "accept": "application/vnd.linkedin.normalized+json+2.1"},
                 archive=False, browser=False, cookies=jar,
             )  # fmt: skip
             return self.doc(f, url, **parse_voyager_profile(parse_json(f.content)))
         f = await self.fetch(url, archive=False)
-        return self.doc(f, url, **parse_public_page(f.text))
+        return self.doc(f, url, **await asyncio.to_thread(parse_public_page, f.text))
 
     async def search(self, query, *, limit=5, sort="relevance"):
         f = await self.fetch(
-            f"{GUEST}/seeMoreJobPostings/search?keywords={quote(query)}&start=0", archive=False
+            f"{GUEST}/seeMoreJobPostings/search?keywords={quote(query)}&start=0",
+            archive=False,
+            anonymous=True,
         )
         return parse_job_search(f.text)[:limit]
 

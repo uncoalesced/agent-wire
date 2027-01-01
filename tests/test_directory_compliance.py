@@ -1,10 +1,12 @@
 # Engineered by uncoalesced
 """Claude Directory rules: tool text describes tools, credentials come from userConfig."""
 
+import asyncio
 import re
 from pathlib import Path
 
 from agent_wire import server
+from agent_wire.auth import cookie_vault
 from agent_wire.channels.tier1_global import github
 
 DIRECTIVES = re.compile(r"\b(automatically call|call it whenever|do not call|never invent|"
@@ -32,19 +34,19 @@ def test_shipped_skill_and_agent_text_has_no_overrides():
         assert not overrides.search(front), (f.name, overrides.search(front)[0])
 
 
-def test_plugin_lock_pins_this_release():
-    """The directory wants a lockfile next to the manifest that declares the uvx server."""
+def test_plugin_lock_pins_its_release():
+    """The directory wants a lockfile next to the manifest that declares the uvx server. The plugin
+    follows PyPI: it is re-pinned after a release is published, so it may trail the repo version."""
     import tomllib
-
-    from agent_wire import __version__
 
     plugin = Path(__file__).resolve().parents[1] / "plugin"
     project = tomllib.loads((plugin / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    assert project["dependencies"] == [f"agent-wire-cli=={__version__}"]
+    version = project["version"]
+    assert project["dependencies"] == [f"agent-wire-cli=={version}"]
     lock = plugin / "uv.lock"
     assert lock.stat().st_size < 256 * 1024
     pins = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
-    assert {"name": "agent-wire-cli", "version": __version__} in [
+    assert {"name": "agent-wire-cli", "version": version} in [
         {"name": p["name"], "version": p["version"]} for p in pins
     ]
 
@@ -66,5 +68,11 @@ def test_no_gh_cli_guard(monkeypatch):
         github.github_token.cache_clear()
 
 
-def test_status_never_scans_browsers():
-    assert "find_cookie_stores" not in vars(server)
+def test_status_never_scans_browsers(tmp_path, monkeypatch):
+    def boom(*a, **kw):
+        raise AssertionError("status looked for browser cookies")
+
+    monkeypatch.setattr(cookie_vault, "find_cookie_stores", boom)
+    monkeypatch.setattr(cookie_vault, "browser_cookies", boom)
+    w = server.Wire(home=tmp_path)
+    assert "[WIRE | status" in asyncio.run(w.status())

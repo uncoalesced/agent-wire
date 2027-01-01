@@ -5,6 +5,8 @@ import time
 from pathlib import Path
 
 ROUTE_TTL_S = 24 * 3600
+MAX_ROUTES = 500
+WAL_TRIES = 100
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS domain_routes (
@@ -17,10 +19,25 @@ CREATE TABLE IF NOT EXISTS domain_routes (
 """
 
 
+def open_wal(path: Path, **kw) -> sqlite3.Connection:
+    """Open a database in WAL mode. Switching a new file to WAL fails at once, without the usual
+    wait, while another server starting at the same moment does the same; so try again."""
+    db = sqlite3.connect(path, **kw)
+    for attempt in range(WAL_TRIES):
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or attempt == WAL_TRIES - 1:
+                db.close()
+                raise
+            time.sleep(0.05)
+    return db
+
+
 class Ledger:
     def __init__(self, path: Path):
-        self._db = sqlite3.connect(path)
-        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db = open_wal(path)
         self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.executescript(SCHEMA)
 
@@ -64,4 +81,9 @@ class Ledger:
             self._db.execute(
                 "INSERT OR REPLACE INTO domain_routes VALUES (?, ?, ?, ?, ?)",
                 (domain, stage, cf_clearance, user_agent, int(time.time())),
+            )
+            self._db.execute(
+                "DELETE FROM domain_routes WHERE rowid IN (SELECT rowid FROM domain_routes"
+                " ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+                (MAX_ROUTES,),
             )

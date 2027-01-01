@@ -122,7 +122,9 @@ class Store:
         """Retention: the newest WIRE_RESEARCH_KEEP runs, none older than KEEP_DAYS (items cascade)."""
         cutoff = (datetime.now(UTC) - timedelta(days=KEEP_DAYS)).isoformat()
         self.db.execute(
-            "DELETE FROM runs WHERE id != ? AND (created_at < ?"
+            "DELETE FROM runs WHERE id != ?"
+            " AND id NOT IN (SELECT last_run_id FROM watches WHERE last_run_id IS NOT NULL)"
+            " AND (created_at < ?"
             " OR id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT ?))",
             (keep_id, cutoff, _keep()),
         )
@@ -144,13 +146,6 @@ class Store:
         )
         return [dict(r) for r in rows]
 
-    def previous(self, topic: str, before_id: int) -> int | None:
-        row = self.db.execute(
-            "SELECT id FROM runs WHERE topic = ? AND id < ? ORDER BY id DESC LIMIT 1",
-            (norm_topic(topic), before_id),
-        ).fetchone()
-        return row["id"] if row else None
-
     def new_items(self, run_id: int, previous_id: int | None) -> list[dict]:
         """Items in this run whose URL never appeared in the previous run of the same topic."""
         rows = self.db.execute("SELECT url_key FROM items WHERE run_id = ?", (previous_id,))
@@ -162,24 +157,24 @@ class Store:
                 out.append(i)
         return out
 
-    def search(self, query: str, limit: int = 10, exclude: int | None = None) -> list[dict]:
+    def search(self, query: str, limit: int = 10) -> list[dict]:
         """Offline, deterministic BM25 over saved briefs' topic, headline and story titles."""
-        return self._search(self.db, query, limit, exclude)
+        return self._search(self.db, query, limit)
 
-    async def search_async(self, query: str, limit: int = 10, exclude: int | None = None):
+    async def search_async(self, query: str, limit: int = 10):
         """`search` off the event loop, on its own connection (sqlite objects stay in a thread)."""
-        return await asyncio.to_thread(self._search_own_conn, query, limit, exclude)
+        return await asyncio.to_thread(self._search_own_conn, query, limit)
 
-    def _search_own_conn(self, query: str, limit: int, exclude: int | None) -> list[dict]:
+    def _search_own_conn(self, query: str, limit: int) -> list[dict]:
         db = sqlite3.connect(self.path)
         db.row_factory = sqlite3.Row
         try:
-            return self._search(db, query, limit, exclude)
+            return self._search(db, query, limit)
         finally:
             db.close()
 
     @staticmethod
-    def _search(db, query: str, limit: int, exclude: int | None) -> list[dict]:
+    def _search(db, query: str, limit: int) -> list[dict]:
         rows = [dict(r) for r in db.execute(
             "SELECT id, topic, mode, days, created_at, headline, summary FROM runs"
             " ORDER BY id DESC LIMIT 2000")]  # fmt: skip
@@ -189,7 +184,6 @@ class Store:
                     md = db.execute("SELECT markdown FROM runs WHERE id = ?", (r["id"],)).fetchone()
                     r["summary"] = summarize(md["markdown"])
                     db.execute("UPDATE runs SET summary = ? WHERE id = ?", (r["summary"], r["id"]))
-        rows = [r for r in rows if r["id"] != exclude]
         if not rows:
             return []
         texts = [f"{r['topic']} {r['topic']} {r['headline']} {r['summary']}" for r in rows]

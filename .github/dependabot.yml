@@ -17,6 +17,20 @@ updates:
     cooldown:
       default-days: 7
 
+  # The Claude plugin's own lockfile.
+  - package-ecosystem: uv
+    directory: /plugin
+    target-branch: dev
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      plugin:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    cooldown:
+      default-days: 7
+
   # Actions are pinned to commit SHAs; this bumps the SHA and the version comment together.
   - package-ecosystem: github-actions
     directory: /

@@ -106,17 +106,17 @@ def test_minute_budget_recovers(tmp_path):
     admit(g, args="3")
 
 
-def test_daily_call_and_byte_budgets_reset_at_utc_midnight(tmp_path):
+@pytest.mark.parametrize("limit", ["max_calls_per_day = 1", "max_bytes_per_day = 100"])
+def test_daily_budgets_reset_at_utc_midnight(tmp_path, limit):
     clock = Clock()
     clock.t = 86_400 * 20_000 + 86_000  # 400 s before midnight UTC
-    g = gov(tmp_path, "max_calls_per_day = 1\nmax_bytes_per_day = 100", clock)
+    g = gov(tmp_path, limit, clock)
     admit(g)
     g.done("wire_read", None, "x", "allowed", 1, 100)
     with pytest.raises(governor.PolicyDenied):
         admit(g, args="2")
     clock.t += 500
     admit(g, args="2")
-    assert g.remaining()["bytes_today"] == 100
 
 
 def test_loop_detector_stops_identical_calls_only(tmp_path):
@@ -211,7 +211,7 @@ def test_audit_lines_hold_no_urls_or_arguments(tmp_path):
     g.admit("wire_read", None, call)
     g.url_gate("https://x.com/p?secret=1")
     g.done("wire_read", None, call, "allowed", 5, 10)
-    text = g.audit.path.read_text()
+    text = g.audit.path.read_text().split('"sig"')[0]  # base64 may hold "/p" by chance
     assert "secret" not in text and "/p" not in text and '"hosts":["x.com"]' in text
 
 

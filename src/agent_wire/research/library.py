@@ -16,11 +16,8 @@ class Library:
         self.store = store
         self.dir = Path(home) / "library"
 
-    def related(self, topic: str, limit: int = 3, exclude: int | None = None) -> list[dict]:
-        return self.store.search(topic, limit=limit, exclude=exclude)
-
-    async def related_async(self, topic: str, limit: int = 3, exclude: int | None = None):
-        return await self.store.search_async(topic, limit=limit, exclude=exclude)
+    async def related_async(self, topic: str, limit: int = 3):
+        return await self.store.search_async(topic, limit=limit)
 
     def search_markdown(self, query: str, limit: int = 10) -> str:
         hits = self.store.search(query, limit=limit)
@@ -39,6 +36,9 @@ class Library:
             (runs_dir / f"{r['id']}.html").write_text(
                 page(full["markdown"], f"#{r['id']} · {r['topic']}"), encoding="utf-8"
             )
+        for old in runs_dir.glob("*.html"):  # pages of runs the store no longer keeps
+            if old.stem.isdigit() and self.store.run(int(old.stem)) is None:
+                old.unlink()
         rows = "".join(
             f"<tr><td>{r['created_at'][:10]}</td><td><a href='runs/{r['id']}.html'>"
             f"{html.escape(r['topic'])}</a></td><td>{r['mode']}</td><td>{r['days']}d</td>"

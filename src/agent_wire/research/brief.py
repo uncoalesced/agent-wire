@@ -1,7 +1,6 @@
 """Render a ResearchResult as a cited Markdown brief, JSON, or a standalone HTML page."""
 
 import html
-import json
 import re
 from datetime import UTC, datetime
 
@@ -22,6 +21,11 @@ def _num(n: int) -> str:
 
 def engagement_line(eng: dict[str, int]) -> str:
     return " ".join(f"{label}{_num(eng[k])}" for k, label in _ENG_LABEL if eng.get(k))
+
+
+def _title(text: str, cap: int | None = None) -> str:
+    """Safe as link text: a title holding "](https://...)" must not make a link of its own."""
+    return " ".join(text.split()).replace("[", "(").replace("]", ")")[:cap]
 
 
 def title_of(r: ResearchResult) -> str:
@@ -76,7 +80,7 @@ def to_markdown(r: ResearchResult, max_clusters: int | None = None) -> str:
         out += ["", "## Trending topics"]
         for i, t in enumerate(r.topics, 1):
             ex = " · ".join(
-                f"[{e['title'][:70]}]({e['url']}){_flag(r, e['url'])}" for e in t["examples"]
+                f"[{_title(e['title'], 70)}]({e['url']}){_flag(r, e['url'])}" for e in t["examples"]
             )
             out.append(f"{i}. **{t['topic']}** · {t['momentum']} · {t['mentions']} stories on "
                        f"{', '.join(t['sources'])}\n   {ex}")  # fmt: skip
@@ -85,7 +89,7 @@ def to_markdown(r: ResearchResult, max_clusters: int | None = None) -> str:
         out += ["", "## Head to head", "", "| | items | heat | sources | top story |",
                 "|---|---|---|---|---|"]  # fmt: skip
         for s in r.subjects:
-            top = f"[{s['top']['title'][:60]}]({s['top']['url']})" if s["top"] else "-"
+            top = f"[{_title(s['top']['title'], 60)}]({s['top']['url']})" if s["top"] else "-"
             out.append(f"| **{s['subject']}** | {s['items']} | {_num(s['heat'])} | "
                        f"{', '.join(s['sources']) or '-'} | {top} |")  # fmt: skip
         if both := max((s["head_to_head"] for s in r.subjects), default=0):
@@ -103,7 +107,7 @@ def to_markdown(r: ResearchResult, max_clusters: int | None = None) -> str:
             when = relative_age(c.first_seen, now) if c.first_seen else "undated"
             bits = (", ".join(c.sources), engagement_line(c.engagement), when, c.momentum(now))
             out.append(
-                f"{idx + 1}. **[{c.title}]({c.lead.hit.url})**{_flag(r, c.lead.hit.url)} · "
+                f"{idx + 1}. **[{_title(c.title)}]({c.lead.hit.url})**{_flag(r, c.lead.hit.url)} · "
                 + " · ".join(b for b in bits if b)
             )
             seen = {c.lead.hit.url}
@@ -124,8 +128,13 @@ def to_markdown(r: ResearchResult, max_clusters: int | None = None) -> str:
     markets = r.markets
     if markets:
         out += ["", "## Where the money is" if p.mode == "discover" else "## What the markets say"]
-        out += [f"- [{i.hit.title}]({i.hit.url}) · {i.hit.snippet} · {engagement_line(i.hit.engagement)}"
+        out += [f"- [{_title(i.hit.title)}]({i.hit.url}) · {i.hit.snippet} · {engagement_line(i.hit.engagement)}"
                 for i in markets[:4]]  # fmt: skip
+
+    if r.predictasiax_markets:
+        out += ["", "## PredictAsiaX", "Prices via PredictAsiaX — predictasiax.com"]
+        out += [f"- [{_title(i.hit.title)}]({i.hit.url}) · {i.hit.snippet}"
+                for i in r.predictasiax_markets[:4]]  # fmt: skip
 
     if r.library:
         out += ["", "## From your library"]
@@ -169,6 +178,7 @@ def to_dict(r: ResearchResult) -> dict:
         "counts": r.counts, "gaps": r.gaps, "subjects": r.subjects, "topics": r.topics,
         "person": r.person, "library": r.library, "headline": headline(r),
         "markets": [item(i) for i in r.markets],
+        "predictasiax_markets": [item(i) for i in r.predictasiax_markets],
         "link_status": {u: {"verdict": c.verdict, "status": c.status, "archive": c.archive,
                             "note": c.note} for u, c in r.link_status.items()},
         "clusters": [{"title": c.title, "score": c.score, "momentum": c.momentum(p.until),
@@ -180,10 +190,6 @@ def to_dict(r: ResearchResult) -> dict:
                       "items": [item(i) for i in c.items]}
                      for idx, c in enumerate(r.clusters)],
     }  # fmt: skip
-
-
-def to_json(r: ResearchResult) -> str:
-    return json.dumps(to_dict(r), ensure_ascii=False, indent=2)
 
 
 PAGE_CSS = """
@@ -203,7 +209,8 @@ def _inline(text: str) -> str:
     text = html.escape(text, quote=False)
     text = _BOLD.sub(r"<strong>\1</strong>", text)
     return _LINK.sub(
-        lambda m: f'<a href="{html.escape(m[2])}" rel="noopener nofollow">{m[1]}</a>', text
+        lambda m: f'<a href="{m[2].replace(chr(34), "%22")}" rel="noopener nofollow">{m[1]}</a>',
+        text,
     )
 
 
@@ -246,13 +253,3 @@ def page(markdown: str, title: str) -> str:
             f"<meta name=viewport content='width=device-width,initial-scale=1'>"
             f"<title>{html.escape(title)}</title><style>{PAGE_CSS}</style></head><body>"
             f"{md_to_html(markdown)}<p class=meta>Generated by agent-wire · {stamp}</p></body></html>")  # fmt: skip
-
-
-def render(r: ResearchResult, fmt: str = "md") -> str:
-    if fmt == "json":
-        return to_json(r)
-    if fmt == "html":
-        return page(to_markdown(r), title_of(r))
-    if fmt != "md":
-        raise ValueError("emit must be md, json or html")
-    return to_markdown(r)

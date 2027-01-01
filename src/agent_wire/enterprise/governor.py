@@ -40,7 +40,7 @@ class Governor:
                  clock=time.time):  # fmt: skip
         self.home, self.policy, self.audit, self.clock = home, policy, audit, clock
         self._calls: deque[float] = deque()
-        self._recent: deque[tuple[float, str]] = deque()
+        self._recent: deque[tuple[float, tuple]] = deque()
         self._day = self._today()
         self._day_calls = self._day_bytes = 0
 
@@ -70,16 +70,21 @@ class Governor:
     def fingerprint(args_repr: str) -> str:
         return hashlib.sha256(args_repr.encode()).hexdigest()[:16]
 
-    def admit(self, tool: str, caller: Principal | None, call: str) -> None:
-        """Allow the call (`call` is its argument fingerprint) or raise PolicyDenied."""
-        _hosts.set([])
-        p, now = self.policy, self.clock()
+    def permit(self, tool: str, caller: Principal | None) -> None:
+        """Kill switch, disabled tools and token scope; no budget is spent."""
+        p = self.policy
         if (self.home / p.kill_switch).exists():
             raise PolicyDenied("KILLED", "an operator stopped this server; do not retry")
         if tool in p.disabled_tools:
             raise PolicyDenied("POLICY_DENIED", f"{tool} is disabled by policy; do not retry")
         if caller is not None and not caller.allows(tool):
             raise PolicyDenied("FORBIDDEN", f"this token is not allowed to call {tool}")
+
+    def admit(self, tool: str, caller: Principal | None, call: str) -> None:
+        """Allow the call (`call` is its argument fingerprint) or raise PolicyDenied."""
+        _hosts.set([])
+        self.permit(tool, caller)
+        p, now = self.policy, self.clock()
         left = self.remaining()
         if left["calls_this_minute"] == 0:
             raise PolicyDenied("BUDGET_EXCEEDED", "per-minute call budget spent; wait 60 seconds")
@@ -88,11 +93,12 @@ class Governor:
         if p.max_repeat_calls:
             while self._recent and now - self._recent[0][0] > LOOP_WINDOW_S:
                 self._recent.popleft()
-            if sum(1 for _, c in self._recent if c == call) >= p.max_repeat_calls:
+            key = (caller.subject if caller else None, tool, call)
+            if sum(1 for _, k in self._recent if k == key) >= p.max_repeat_calls:
                 raise PolicyDenied(
                     "LOOP_DETECTED", "the same call keeps repeating; change it or stop"
                 )
-        self._recent.append((now, call))
+            self._recent.append((now, key))
         self._calls.append(now)
         self._day_calls += 1
 
@@ -122,11 +128,14 @@ class Governor:
                               hosts=list(_hosts.get() or []))  # fmt: skip
 
 
-def build(home: Path, *, autonomous: bool = False) -> Governor | None:
-    """A governor when the operator wrote a policy (or asked for --autonomous); None otherwise."""
+def build(home: Path, *, autonomous: bool = False, remote: bool = False) -> Governor | None:
+    """A governor when the operator wrote a policy or asked for --autonomous, and always in remote
+    mode, where token scopes must hold even without a policy; None otherwise."""
     from agent_wire.enterprise.policy import load
 
     policy = load(home, autonomous=autonomous)
+    if policy is None and remote:
+        policy = Policy()
     if policy is None:
         return None
     return Governor(home, policy, AuditLog(home) if policy.audit else None)

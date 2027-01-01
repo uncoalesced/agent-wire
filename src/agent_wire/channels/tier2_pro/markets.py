@@ -1,12 +1,12 @@
 """Markets: Yahoo Finance (global), NSE India, Screener.in ratios, CoinGecko crypto."""
 
 import asyncio
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from curl_cffi.requests.exceptions import RequestException
 from selectolax.lexbor import LexborHTMLParser
 
-from agent_wire.channels.base import Channel, WireUnsupported, ts
+from agent_wire.channels.base import Channel, WireUnsupported, on_host, ts
 from agent_wire.engine.http_pool import Fetched
 from agent_wire.engine.waterfall import WireFetchError
 from agent_wire.firewall.outbound_privacy import parse_json
@@ -47,7 +47,9 @@ def yahoo_row(chart: dict, summary: dict | None = None) -> dict:
 
 
 def nse_row(data: dict) -> dict:
-    info, price = data.get("info", {}), data.get("priceInfo", {})
+    info, price = data.get("info") or {}, data.get("priceInfo") or {}
+    if price.get("lastPrice") is None:
+        raise ValueError("nse: no price for this symbol")
     hl = price.get("weekHighLow", {})
     return {"symbol": info.get("symbol"), "name": info.get("companyName"), "price": price.get("lastPrice"),
             "currency": "INR", "change_pct": price.get("pChange"), "high52": hl.get("max"), "low52": hl.get("min"),
@@ -81,6 +83,12 @@ def table(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _after(name: str, segs: list[str]) -> str:
+    """The path segment that follows `name`: /quote/%5EGSPC -> ^GSPC."""
+    i = segs.index(name) + 1 if name in segs else len(segs)
+    return unquote(segs[i]) if i < len(segs) else ""
+
+
 class MarketsChannel(Channel):
     name = "markets"
 
@@ -88,6 +96,8 @@ class MarketsChannel(Channel):
         super().__init__(ctx)
         self._crumb: str | None = None
         self._crumb_lock = asyncio.Lock()  # ten tickers share one handshake
+        self._nse_ready = False
+        self._nse_lock = asyncio.Lock()
 
     async def _chrome(self, url: str, **kw) -> Fetched:
         """Anonymous shared chrome session: Yahoo/NSE need the cookies they set on a first visit."""
@@ -99,15 +109,21 @@ class MarketsChannel(Channel):
                 self._crumb = None
             if not self._crumb:
                 await self._chrome("https://fc.yahoo.com/")
-                self._crumb = (await self._chrome(f"{YF}/v1/test/getcrumb")).text.strip() or None
+                f = await self._chrome(f"{YF}/v1/test/getcrumb")
+                self._crumb = (f.text.strip() or None) if f.ok else None
             return self._crumb
 
     async def _yahoo(self, sym: str) -> tuple[dict, Fetched]:
-        f = await self._chrome(f"{YF}/v8/finance/chart/{quote(sym)}?range=1d&interval=1d")
+        f, summary = await asyncio.gather(
+            self._chrome(f"{YF}/v8/finance/chart/{quote(sym)}?range=1d&interval=1d"),
+            self._summary(sym),
+        )
         if not f.ok:
             raise WireFetchError(f"yahoo {sym}: HTTP {f.status}")
-        chart = parse_json(f.content)
-        summary = None
+        return yahoo_row(parse_json(f.content), summary), f
+
+    async def _summary(self, sym: str) -> dict | None:
+        """P/E and market cap: a bonus over the chart quote, so never an error."""
         try:
             crumb = await self._get_crumb()
             for retry in (True, False):
@@ -118,17 +134,20 @@ class MarketsChannel(Channel):
                 if s.status == 401 and retry:  # crumb expired: one fresh handshake, one retry
                     crumb = await self._get_crumb(stale=crumb)
                     continue
-                summary = parse_json(s.content)["quoteSummary"]["result"][0] if s.ok else None
-                break
+                return parse_json(s.content)["quoteSummary"]["result"][0] if s.ok else None
         except ERRORS:
-            summary = None  # P/E and market cap are a bonus over the chart quote
-        return yahoo_row(chart, summary), f
+            pass
+        return None
 
     async def _nse(self, sym: str) -> tuple[dict, Fetched]:
-        await self._chrome("https://www.nseindia.com/")
+        async with self._nse_lock:  # the quote API needs the cookies of one home page visit
+            if not self._nse_ready:
+                self._nse_ready = (await self._chrome("https://www.nseindia.com/")).ok
+        page = f"https://www.nseindia.com/get-quotes/equity?symbol={quote(sym)}"
         f = await self._chrome(f"https://www.nseindia.com/api/quote-equity?symbol={quote(sym)}",
-                               headers={"Referer": f"https://www.nseindia.com/get-quotes/equity?symbol={sym}"})  # fmt: skip
+                               headers={"Referer": page})  # fmt: skip
         if not f.ok:
+            self._nse_ready = False
             raise WireFetchError(f"nse {sym}: HTTP {f.status}")
         return nse_row(parse_json(f.content)), f
 
@@ -180,18 +199,19 @@ class MarketsChannel(Channel):
                 metadata={"source": "screener.in"},
             )
         if host == "nseindia.com":
-            token = "nse:" + parse_qs(p.query).get("symbol", [""])[0]
+            symbol = parse_qs(p.query).get("symbol", [""])[0]
+            token = f"nse:{symbol}" if symbol else ""
         elif host == "coingecko.com":
-            # /en/coins/<id>[/historical_data...]: the id follows "coins"
-            i = segs.index("coins") + 1 if "coins" in segs else len(segs) - 1
-            token = "crypto:" + (segs[i] if 0 <= i < len(segs) else "")
-        else:  # finance.yahoo.com/quote/SYM
-            i = segs.index("quote") + 1 if "quote" in segs else len(segs) - 1
-            token = segs[i] if 0 <= i < len(segs) else ""
-        if token.endswith(":") or not token:
-            raise WireUnsupported(f"markets: no symbol in {url}; try a /quote/<SYMBOL> URL")
-        row, f = await self.quote(token)
-        news = await self._news(row["symbol"]) if host == "finance.yahoo.com" else ""
+            coin = _after("coins", segs)  # /en/coins/<id>[/historical_data...]
+            token = f"crypto:{coin}" if coin else ""
+        else:
+            token = _after("quote", segs) if on_host(host, "finance.yahoo.com") else ""
+        if not token:  # an article, a screen, a list: a page like any other
+            return await self.ctx.channel("web").read(url, query=query, section=section)
+        if on_host(host, "finance.yahoo.com"):
+            (row, f), news = await asyncio.gather(self.quote(token), self._news(token))
+        else:
+            (row, f), news = await self.quote(token), ""
         body = table([row]) + (f"\n\n## News\n{news}" if news else "")
         return self.doc(f, url, title=f"{row.get('name') or row['symbol']} quote", body=body,
                         metadata={"exchange": row.get("exchange")})  # fmt: skip

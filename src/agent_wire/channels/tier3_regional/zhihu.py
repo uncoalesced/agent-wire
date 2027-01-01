@@ -1,5 +1,6 @@
 """Zhihu: questions with top answers, single answers and zhuanlan articles from js-initialData."""
 
+import asyncio
 import re
 from urllib.parse import urlsplit
 
@@ -49,8 +50,12 @@ class ZhihuChannel(Channel):
         else:
             return await self.ctx.channel("web").read(url, query=query, section=section)
         f = await self.fetch(url, archive=False)
-        state = script_json(f.text, "script#js-initialData") or {}
-        return self.doc(f, url, **parse_initial(state, kind, ident, answer, include_comments))
+
+        def parse():
+            state = script_json(f.text, "script#js-initialData") or {}
+            return parse_initial(state, kind, ident, answer, include_comments)
+
+        return self.doc(f, url, **await asyncio.to_thread(parse))
 
     async def search(self, query, *, limit=5, sort="relevance"):
         raise WireUnsupported(

@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+import sqlite3
 import time
 from functools import partial, wraps
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from curl_cffi.requests.exceptions import RequestException
-from fastmcp import FastMCP
 
 from agent_wire import __version__
 from agent_wire.auth.cookie_vault import CookieVault
@@ -16,7 +17,7 @@ from agent_wire.auth.rate_limiter import RateLimiter
 from agent_wire.cache.ring_buffer import RingBuffer
 from agent_wire.cache.sqlite_ledger import Ledger
 from agent_wire.channels import MODULES
-from agent_wire.channels.base import Context, WireUnsupported, listing
+from agent_wire.channels.base import Context, listing, missed
 from agent_wire.channels.tier1_global.search import fuse
 from agent_wire.codemode import api as codemode_api
 from agent_wire.compression.bm25_slicer import (
@@ -26,14 +27,18 @@ from agent_wire.compression.bm25_slicer import (
     truncate_tokens,
 )
 from agent_wire.compression.dam_formatter import envelope, format_comments, render_document
-from agent_wire.config import get_profile, init_wire_home
-from agent_wire.engine.http_pool import HttpPool, registrable_domain
+from agent_wire.config import get_profile, init_wire_home, pq_only
+from agent_wire.engine.http_pool import HttpPool, registrable_domain, scope
 from agent_wire.engine.stealth_browser import StealthBrowser
-from agent_wire.engine.waterfall import Waterfall, WireFetchError
+from agent_wire.engine.waterfall import Waterfall
 from agent_wire.enterprise.governor import PolicyDenied
 from agent_wire.enterprise.governor import build as build_governor
-from agent_wire.firewall.inbound_shield import shield_comments, spotlight
-from agent_wire.firewall.outbound_privacy import WirePrivacyBlockError, scrub
+from agent_wire.firewall.inbound_shield import (
+    shield_comments,
+    spotlight,
+    strip_invisible_unicode,
+)
+from agent_wire.firewall.outbound_privacy import scrub
 from agent_wire.firewall.ssrf_guard import check_url, set_url_policy
 from agent_wire.models import WireComment, WireDocument, WireSearchHit, WireTelemetry
 from agent_wire.remote import AnonymousVault
@@ -42,11 +47,20 @@ from agent_wire.shield import Shield
 from agent_wire.shield import events as shield_events
 from agent_wire.verify import citations
 
+if TYPE_CHECKING:  # importing it takes longer than everything else here, and the CLI never needs it
+    from fastmcp import FastMCP
+
 MAX_URLS = 10
+MAX_HITS, MAX_ITEMS, MAX_EXPAND, MAX_TOKENS = 25, 50, 10, 20_000  # what an MCP client may ask for
 COMMENT_SHARE = 0.5  # of a document's budget, when it has both a body and comments
 HEADER_SLACK = 60  # title / metadata / headings around the sliced body
-EXPECTED = (WireFetchError, WireUnsupported, WirePrivacyBlockError, RequestException,
-            ValueError, KeyError, TimeoutError)  # fmt: skip
+
+
+def _raise_cancelled(results: list) -> None:
+    """One URL's or platform's failure, whatever it is, is that item's error. Cancellation is not."""
+    for r in results:
+        if isinstance(r, BaseException) and not isinstance(r, Exception):
+            raise r
 
 
 def _shielded(tool: str):
@@ -64,6 +78,7 @@ def _shielded(tool: str):
                 return await guarded(self, *args, **kwargs)
             caller, call = _caller(), gov.fingerprint(repr((args, sorted(kwargs.items()))))
             try:
+                self._identified(caller)
                 gov.admit(tool, caller, call)
             except PolicyDenied as d:
                 gov.done(tool, caller, call, "denied", 0, code=d.code)
@@ -82,6 +97,9 @@ def _shielded(tool: str):
 
         @wraps(fn)
         async def guarded(self, *args, **kwargs):
+            if self.remote and scope.get() is None:  # callers never share a site's cookies
+                async with self.pool.isolated():
+                    return await guarded(self, *args, **kwargs)
             with self.shield.watch(tool) as rec:
                 try:
                     out = await fn(self, *args, **kwargs)
@@ -134,19 +152,47 @@ class Wire:
         self.profile = get_profile(profile)
         self.remote = remote
         self.home = init_wire_home(home)
-        self.governor = build_governor(self.home, autonomous=autonomous)
+        self.governor = build_governor(self.home, autonomous=autonomous, remote=remote)
+        self.require_caller = False  # set by serve_remote when callers must present a token
         set_url_policy(self.governor.url_gate if self.governor else None)
         self.ledger = Ledger(self.home / "cache.db")
         self.vault = AnonymousVault(self.home) if remote else CookieVault(self.home)
         self.pool = HttpPool()
         self.browser = StealthBrowser(self.home)
-        self.waterfall = Waterfall(self.pool, self.ledger, self.vault, RateLimiter(), self.browser)
+        self.waterfall = Waterfall(self.pool, self.ledger, self.vault, RateLimiter(),
+                                   None if remote else self.browser, anonymous=remote)  # fmt: skip
         self.ctx = Context(self.pool, self.waterfall, self.vault, self.ledger)
         self.buffer = RingBuffer()
         self.seen: set[str] = set()  # every link a tool returned this session, for wire_cite
         self.shield = Shield(self.home)
 
+    def _identified(self, caller) -> None:
+        if self.require_caller and caller is None:
+            raise PolicyDenied("FORBIDDEN", "the caller could not be identified")
+
+    async def governed(self, tool: str, args_repr: str, call):
+        """Run one Code Mode call under the same checks, budgets and audit as the tool itself."""
+        gov = self.governor
+        if gov is None:
+            return await call()
+        caller, mark, t0 = _caller(), gov.fingerprint(args_repr), time.perf_counter()
+        try:
+            self._identified(caller)
+            gov.admit(tool, caller, mark)
+        except PolicyDenied as d:
+            gov.done(tool, caller, mark, "denied", 0, code=d.code)
+            raise
+        decision = "error"
+        try:
+            out = await call()
+            decision = "allowed"
+            return out
+        finally:
+            gov.done(tool, caller, mark, decision, int((time.perf_counter() - t0) * 1000))
+
     def _saw(self, *texts_or_urls: str) -> None:
+        if self.remote:  # one server, many callers: none may learn what another one read
+            return
         for t in texts_or_urls:
             if t:
                 self.seen.update(citations.normalize_url(u) for u in citations.find_urls(t))
@@ -183,14 +229,20 @@ class Wire:
         from agent_wire.research.brief import to_dict, to_markdown
         from agent_wire.research.engine import Researcher
 
-        library = self.library if self.home.joinpath("research.db").exists() else None
+        if store and self.remote:
+            raise ValueError("remote mode keeps no research library")
+        saved = not self.remote and self.home.joinpath("research.db").exists()
+        library = self.library if saved else None
         r = await Researcher(self).run(topic, days=days, sources=platforms, mode=mode, depth=depth,
                                        as_of=as_of, github_user=github_user, library=library,
                                        verify_links=verify_links)  # fmt: skip
         self._saw(*(i.hit.url for i in r.items), *(i.hit.link or "" for i in r.items))
         md, data = to_markdown(r), to_dict(r)
         if store:
-            r.run_id = data["run_id"] = self.store.save(r, md, data)
+            try:
+                r.run_id = data["run_id"] = self.store.save(r, md, data)
+            except sqlite3.Error as e:  # a locked library must not cost the finished brief
+                md += f"\n\n_(not saved to the library: {e})_"
         return r, md, data
 
     @_shielded("wire_research")
@@ -241,8 +293,8 @@ class Wire:
         doc = doc.model_copy(update={"comments": comments})
         # Compare what is emitted: another query or budget must not read as "unchanged".
         doc = _fit(doc, query, budget)
-        header = ""
-        if delta_check:
+        header, full = "", None
+        if delta_check and not self.remote:  # callers of a remote server share one buffer
             full = render_document(doc)
             if force:
                 self.buffer.put(doc.url, full, _ids(doc.comments), doc.body)
@@ -260,7 +312,7 @@ class Wire:
                         }
                     )
 
-        text = self._scrub(doc, render_document(doc))
+        text = self._scrub(doc, render_document(doc) if header or full is None else full)
         if header:
             text = f"{header}\n\n{text}"
         tokens = count_tokens(text)
@@ -282,15 +334,23 @@ class Wire:
 
     @staticmethod
     def _error(target: str, exc: Exception) -> str:
-        return f"[WIRE | error | {target}] {type(exc).__name__}: {scrub(str(exc))}"
+        # The message can quote a server (a redirect target, a field of its JSON): keep it quoted.
+        text = scrub(" ".join(strip_invisible_unicode(str(exc)).split()))
+        text = text if len(text) <= 500 else text[:500] + "…"
+        head = f"[WIRE | error | {' '.join(target.split())}] {type(exc).__name__}"
+        return spotlight(head, text) if text else head
 
     async def _read_one(self, url: str, query, section, include_comments):
         t0 = time.perf_counter()
         shield_events.current_url.set(url)  # this task's events belong to this URL
         check_url(url)  # fails fast; every request hop is re-checked against DNS in HttpPool
-        name = route_url(url)
+        name, lost = route_url(url), []
+        missed.set(lost)
         doc = await self.ctx.channel(name).read(url, query=query, section=section,
                                                 include_comments=include_comments)  # fmt: skip
+        if lost:  # say so, or "no comments" reads as a fact about the page
+            note = {"could not be loaded": ", ".join(dict.fromkeys(lost))}
+            doc = doc.model_copy(update={"metadata": {**doc.metadata, **note}})
         return doc, int((time.perf_counter() - t0) * 1000)
 
     async def _read_many(self, urls, query, section, include_comments) -> list:
@@ -299,9 +359,7 @@ class Wire:
             *(self._read_one(u, query, section, include_comments) for u in urls),
             return_exceptions=True,
         )
-        for r in results:
-            if isinstance(r, BaseException) and not isinstance(r, EXPECTED):
-                raise r
+        _raise_cancelled(results)
         return results
 
     async def _search_lists(self, query, platforms, limit, sort) -> tuple[list[str], list]:
@@ -316,21 +374,21 @@ class Wire:
             *(self.ctx.channel(n).search(query, limit=limit, sort=sort) for n in names),
             return_exceptions=True,
         )
-        for r in results:
-            if isinstance(r, BaseException) and not isinstance(r, EXPECTED):
-                raise r
+        _raise_cancelled(results)
         return names, results
 
     async def _cite_checks(self, text, check_quotes):
         text = "\n".join(text) if isinstance(text, list) else text or ""
+        if len(text) > citations.MAX_TEXT:
+            raise ValueError(f"text longer than {citations.MAX_TEXT:,} characters; split it")
         claims = citations.find_canaries(text)
-        found = citations.extract_citations(text)
+        found = await asyncio.to_thread(citations.extract_citations, text)
         cites, dropped = found[: citations.MAX_CITATIONS], len(found) - citations.MAX_CITATIONS
         checks = await citations.Checker(self.ctx.waterfall, self.ctx.pool).check_all(
             cites, check_quotes=check_quotes
         )
         for c in checks:
-            c.seen = citations.normalize_url(c.url) in self.seen
+            c.seen = self.remote or citations.normalize_url(c.url) in self.seen
         return checks, claims, max(dropped, 0)
 
     # ---- structured data (Code Mode scripts); each returns (data, raw tokens fetched) --------
@@ -365,7 +423,12 @@ class Wire:
                 out.append({"url": url, "error": f"{type(r).__name__}: {scrub(str(r))}"})
                 continue
             doc, _ = r
-            out.append(self._doc_data(doc, query, budget))
+            try:
+                out.append(self._doc_data(doc, query, budget))
+            except Exception as e:  # noqa: BLE001 - one page that cannot be rendered is one error
+                out.append({"url": url, "error": f"{type(e).__name__}: {scrub(str(e))}"})
+                continue
+            self._saw(url)
             raw += max(doc.raw_bytes // 4, count_tokens(doc.body))
         return out, raw
 
@@ -441,7 +504,11 @@ class Wire:
                 out.append(self._error(url, r))
                 continue
             doc, ms = r
-            rendered = self._render(doc, query, budget, force)
+            try:
+                rendered = self._render(doc, query, budget, force)
+            except Exception as e:  # noqa: BLE001 - one page that cannot be rendered is one error
+                out.append(self._error(url, e))
+                continue
             self._saw(url, doc.url, rendered if isinstance(rendered, str) else rendered[0])
             out.append(self._wrap(doc, rendered, ms))
         if dropped:
@@ -477,14 +544,15 @@ class Wire:
             budget = max((max_tokens - count_tokens(hit_text)) // len(top), 150)
             reads = await asyncio.gather(*(self._read_one(h.url, query, None, True) for h in top),
                                          return_exceptions=True)  # fmt: skip
+            _raise_cancelled(reads)
             for hit, r in zip(top, reads, strict=True):
                 if isinstance(r, BaseException):
-                    if not isinstance(r, EXPECTED):
-                        raise r
                     continue
                 doc, _ = r
-                rendered = self._render(doc, query, budget, delta_check=False)
-                text, _, raw = rendered
+                try:
+                    text, _, raw = self._render(doc, query, budget, delta_check=False)
+                except Exception:  # noqa: BLE001,S112 - the hit itself is still listed above
+                    continue
                 self._saw(doc.url, text)
                 deep.append(f"#### {doc.title or hit.title}\n{hit.url}\n\n{text}")
                 raw_total += raw
@@ -503,9 +571,9 @@ class Wire:
             doc = await self.ctx.channel(route_platform(platform)).feed(
                 target, sort=sort, limit=limit
             )
-        except EXPECTED as e:
+            rendered = self._render(doc, None, max_tokens, delta_check=False)
+        except Exception as e:  # noqa: BLE001 - whatever a feed broke, the tool answers
             return self._error(f"{platform}:{target}", e)
-        rendered = self._render(doc, None, max_tokens, delta_check=False)
         self._saw(doc.url, rendered[0])
         return self._wrap(doc, rendered, int((time.perf_counter() - t0) * 1000))
 
@@ -514,10 +582,10 @@ class Wire:
         t0 = time.perf_counter()
         try:
             doc = await self.ctx.channel(route_platform(platform)).me(target, limit=limit)
-        except EXPECTED as e:
+            doc = doc.model_copy(update={"auth": "cookie" if doc.auth == "none" else doc.auth})
+            rendered = self._render(doc, None, max_tokens, delta_check=False)
+        except Exception as e:  # noqa: BLE001 - whatever the account page broke, the tool answers
             return self._error(f"me:{platform}:{target}", e)
-        doc = doc.model_copy(update={"auth": "cookie" if doc.auth == "none" else doc.auth})
-        rendered = self._render(doc, None, max_tokens, delta_check=False)
         self._saw(doc.url, rendered[0])
         return self._wrap(doc, rendered, int((time.perf_counter() - t0) * 1000))
 
@@ -525,8 +593,13 @@ class Wire:
     async def cite(self, text: str | list[str], check_quotes: bool = True) -> str:
         """Check an answer's sources: [[UNSOURCED]] markers, dead links, quotes, provenance."""
         t0 = time.perf_counter()
-        checks, claims, dropped = await self._cite_checks(text, check_quotes)
-        report, evidence = citations.render(checks, claims, dropped)
+        try:
+            checks, claims, dropped = await self._cite_checks(text, check_quotes)
+        except ValueError as e:
+            return self._error("cite", e)
+        whole = "\n".join(text) if isinstance(text, list) else text
+        loose = citations.unlinked_quotes(whole) if check_quotes else 0
+        report, evidence = citations.render(checks, claims, dropped, loose)
         ms = int((time.perf_counter() - t0) * 1000)
         head = f"[WIRE | cite | {citations.summary(checks, claims)} | {ms}ms]\n{scrub(report)}"
         # Verdicts and advice are ours; only what the pages themselves say is untrusted.
@@ -534,6 +607,18 @@ class Wire:
 
     async def status(self, refresh: bool = False) -> str:
         t0 = time.perf_counter()
+        if self.governor:
+            caller = _caller()
+            try:
+                self._identified(caller)
+                self.governor.permit("wire_status", caller)
+            except PolicyDenied as d:
+                self.governor.done("wire_status", caller, "", "denied", 0, code=d.code)
+                return d.render("wire_status")
+        if self.remote:  # nothing about the operator's machine or what other callers read
+            return f"[WIRE | status | {int((time.perf_counter() - t0) * 1000)}ms]\n" + "\n".join(
+                (f"agent-wire {__version__} · remote mode: public pages only, no accounts",
+                 f"channels: {len(MODULES)} ({', '.join(MODULES)})"))  # fmt: skip
         routes = self.ledger.routes()[:15]
         lines = [
             f"agent-wire {__version__} · profile {self.profile_name} · home {self.home}",
@@ -544,6 +629,8 @@ class Wire:
             "import a browser login: wire auth login <site> --from-browser (CLI only; Chrome, "
             + "Edge and Brave need agent-wire-cli[browser-cookies])",
             f"stage-4 browser: {'available' if self.browser.available() else 'not installed (pip install agent-wire-cli[stealth])'}",
+            "key exchange: post-quantum hybrid (X25519MLKEM768) "
+            + ("required by WIRE_PQ_ONLY" if pq_only() else "offered to every site"),
             "route cache: " + (", ".join(f"{d}→stage {s}" for d, s in routes) or "empty"),
             f"session buffer: {len(self.buffer)} pages, {self.buffer.total_bytes // 1024} KB",
             self.shield.status_line(),
@@ -624,8 +711,7 @@ DESCRIPTIONS = {
             "bookmarks, notifications, stats."
         ),
         "wire_status": (
-            "Check agent-wire channel health, saved login sessions, and anti-bot route cache in "
-            "under 10ms."
+            "Check agent-wire channel health, saved login sessions, and the anti-bot route cache."
         ),
         "wire_research": (
             "Research what people said about a topic in the last N days (default 30) across Reddit, "
@@ -683,15 +769,21 @@ CODE_MODE_INSTRUCTIONS = (
 )
 
 
+def _clamp(value: int, low: int, high: int) -> int:
+    return max(low, min(value, high))
+
+
 def create_server(
     profile: str = "standard", home: Path | None = None, wire: Wire | None = None,
     code_mode: bool = False, remote: bool = False, autonomous: bool = False,
-) -> FastMCP:  # fmt: skip
+) -> "FastMCP":  # fmt: skip
+    from fastmcp import FastMCP
+
     wire = wire or Wire(profile, home, remote=remote, autonomous=autonomous)
     p, d = wire.profile, DESCRIPTIONS[profile]
     instructions = CODE_MODE_INSTRUCTIONS if code_mode else INSTRUCTIONS
     mcp = FastMCP("agent_wire", instructions=instructions if profile == "standard" else None,
-                  version=__version__)  # fmt: skip
+                  version=__version__, mask_error_details=wire.remote or None)  # fmt: skip
 
     if code_mode or profile == "standard":
 
@@ -707,7 +799,7 @@ def create_server(
             },
         )
         async def wire_run(code: str, max_tokens: int = p["read_max_tokens"]) -> str:
-            return await wire.run(code, max_tokens)
+            return await wire.run(code, _clamp(max_tokens, 1, MAX_TOKENS))
 
     if code_mode:
         _status_tool(mcp, wire, d)
@@ -729,7 +821,8 @@ def create_server(
         urls: str | list[str], query: str | None = None, section: str | None = None,
         include_comments: bool = True, max_tokens: int = p["read_max_tokens"], force: bool = False,
     ) -> str:  # fmt: skip
-        return await wire.read(urls, query, section, include_comments, max_tokens, force)
+        return await wire.read(urls, query, section, include_comments,
+                               _clamp(max_tokens, 1, MAX_TOKENS), force)  # fmt: skip
 
     @mcp.tool(
         name="wire_search",
@@ -746,7 +839,9 @@ def create_server(
         query: str, platforms: list[str] | None = None, limit: int = 5, sort: str = "relevance",
         auto_expand_top: int = p["auto_expand_top"], max_tokens: int = p["search_max_tokens"],
     ) -> str:  # fmt: skip
-        return await wire.search(query, platforms, limit, sort, auto_expand_top, max_tokens)
+        return await wire.search(query, platforms, _clamp(limit, 1, MAX_HITS), sort,
+                                 _clamp(auto_expand_top, 0, MAX_EXPAND),
+                                 _clamp(max_tokens, 1, MAX_TOKENS))  # fmt: skip
 
     @mcp.tool(
         name="wire_feed",
@@ -761,7 +856,8 @@ def create_server(
     )
     async def wire_feed(platform: str, target: str, sort: str = "hot", limit: int = 10,
                         max_tokens: int = 2000) -> str:  # fmt: skip
-        return await wire.feed(platform, target, sort, limit, max_tokens)
+        return await wire.feed(platform, target, sort, _clamp(limit, 1, MAX_ITEMS),
+                               _clamp(max_tokens, 1, MAX_TOKENS))  # fmt: skip
 
     if not remote:  # an account read needs a saved session; remote mode is anonymous only
 
@@ -778,7 +874,8 @@ def create_server(
         )
         async def wire_me(platform: str, target: str = "latest_posts", limit: int = 5,
                           max_tokens: int = 1500) -> str:  # fmt: skip
-            return await wire.me(platform, target, limit, max_tokens)
+            return await wire.me(platform, target, _clamp(limit, 1, MAX_ITEMS),
+                                 _clamp(max_tokens, 1, MAX_TOKENS))  # fmt: skip
 
     _status_tool(mcp, wire, d)
 
@@ -799,6 +896,8 @@ def create_server(
         store: bool = False, preflight: bool = False, max_tokens: int | None = None,
         verify_links: bool = True,
     ) -> str:  # fmt: skip
+        if max_tokens is not None:
+            max_tokens = _clamp(max_tokens, 1, MAX_TOKENS)
         return await wire.research(topic, days, platforms, mode, depth, as_of, github_user,
                                    store=store, preflight=preflight, max_tokens=max_tokens,
                                    verify_links=verify_links)  # fmt: skip
@@ -821,7 +920,7 @@ def create_server(
     return mcp
 
 
-def _status_tool(mcp: FastMCP, wire: Wire, d: dict) -> None:
+def _status_tool(mcp: "FastMCP", wire: Wire, d: dict) -> None:
     @mcp.tool(
         name="wire_status",
         title="Check agent-wire status",

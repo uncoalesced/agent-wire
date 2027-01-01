@@ -7,6 +7,7 @@ shortly after posting so scores lag the live site). Thread reads fall back to Ar
 
 import asyncio
 import base64
+import html
 import os
 import re
 import time
@@ -14,6 +15,7 @@ from datetime import UTC, datetime
 from urllib.parse import quote, urlencode, urlsplit
 
 import defusedxml.ElementTree as ET  # untrusted feeds: no entity expansion, no DTDs
+from curl_cffi.requests.exceptions import RequestException
 
 from agent_wire.channels.base import (
     STOP_WORDS,
@@ -34,6 +36,7 @@ PULLPUSH = "https://api.pullpush.io/reddit/search/submission/"
 ATOM = "{http://www.w3.org/2005/Atom}"
 ARCTIC_NOTE = "Arctic Shift archive copy (scores/comments as captured, not live)"
 PRUNE_DEPTH, PRUNE_SCORE = 3, 2
+TOKEN_RETRY_S = 300
 BLOCKED_HINT = (
     "Reddit blocks anonymous access from this network. Set REDDIT_CLIENT_ID (a free 'installed app' "
     "at reddit.com/prefs/apps) or run `wire auth login reddit.com`."
@@ -62,7 +65,10 @@ def parse_comments(children: list, depth: int = 0) -> list[WireComment]:
 
 
 def parse_thread(data: list) -> dict:
-    post = data[0]["data"]["children"][0]["data"]
+    posts = data[0]["data"]["children"] if isinstance(data, list) and data else []
+    if not posts:
+        raise WireFetchError("reddit: no such thread")
+    post = posts[0]["data"]
     body = post.get("selftext") or ""
     if not post.get("is_self") and post.get("url"):
         link = WWW + post["url"] if post["url"].startswith("/") else post["url"]  # crossposts
@@ -122,13 +128,14 @@ def rss_hits(content: bytes) -> list[WireSearchHit]:
         link = e.find(f"{ATOM}link")
         body = e.findtext(f"{ATOM}content") or ""
         out = re.search(r'href="([^"]+)">\[link\]', body)
+        out = html.unescape(out[1]) if out else ""
         author = (e.findtext(f"{ATOM}author/{ATOM}name") or "").removeprefix("/u/")
         hits.append(WireSearchHit(
             url=link.get("href", "") if link is not None else "", title=e.findtext(f"{ATOM}title") or "",
             snippet=html_text(body).split("submitted by")[0].strip()[:300], source="reddit",
             timestamp=ts(e.findtext(f"{ATOM}published") or e.findtext(f"{ATOM}updated")),
             author=author or None,
-            link=out.group(1) if out and "reddit.com" not in out.group(1) else None,
+            link=out if out and not on_host(out, "reddit.com") else None,
         ))  # fmt: skip
     return hits
 
@@ -154,9 +161,21 @@ def reddit_sort(sort: str) -> str:
 def _path(url: str) -> str:
     parts = urlsplit(url)
     path = parts.path.rstrip("/")
-    if (parts.hostname or "").endswith("redd.it"):
+    if parts.hostname in ("redd.it", "www.redd.it"):
         return f"/comments{path}"
     return path.removesuffix(".json")
+
+
+_SORTS = frozenset({"hot", "new", "top", "rising", "controversial", "best"})
+_USER_TABS = frozenset({"submitted", "comments", "overview"})
+
+
+def _thread_id(segs: list[str]) -> str | None:
+    """The post id after /comments/; "r/comments" and "user/x/comments" are not threads."""
+    start = 0 if segs[:1] == ["comments"] else 2
+    i = segs.index("comments", start) + 1 if "comments" in segs[start:] else len(segs)
+    found = segs[i] if i < len(segs) else ""
+    return found if re.fullmatch(r"[a-z0-9]{2,10}", found) else None
 
 
 class RedditChannel(Channel):
@@ -175,21 +194,25 @@ class RedditChannel(Channel):
         client_id = os.environ.get("REDDIT_CLIENT_ID")
         if not client_id:
             return None
-        if self._token and time.time() < self._token_expires:
+        if time.time() < self._token_expires:  # None while a refusal is still fresh
             return self._token
         secret = os.environ.get("REDDIT_CLIENT_SECRET", "")
         basic = base64.b64encode(f"{client_id}:{secret}".encode()).decode()
         grant = (
             "client_credentials" if secret else "https://oauth.reddit.com/grants/installed_client"
         )
-        f = await self.ctx.pool.get(
-            "https://www.reddit.com/api/v1/access_token", method="POST", impersonate=None,
-            headers={"Authorization": f"Basic {basic}"},
-            data={"grant_type": grant, "device_id": "DO_NOT_TRACK_THIS_DEVICE"},
-        )  # fmt: skip
-        body = parse_json(f.content) if f.ok else {}
+        try:
+            f = await self.ctx.pool.get(
+                "https://www.reddit.com/api/v1/access_token", method="POST", impersonate=None,
+                headers={"Authorization": f"Basic {basic}"},
+                data={"grant_type": grant, "device_id": "DO_NOT_TRACK_THIS_DEVICE"},
+            )  # fmt: skip
+            body = parse_json(f.content) if f.ok else {}
+        except (WireFetchError, RequestException, ValueError):
+            body = {}  # the public endpoints are still worth a try
         self._token = body.get("access_token")
-        self._token_expires = time.time() + int(body.get("expires_in", 3600)) - 60
+        valid = int(body.get("expires_in") or 3600) - 60 if self._token else TOKEN_RETRY_S
+        self._token_expires = time.time() + valid
         return self._token
 
     async def _json(self, path: str, query: str = "", **kw):
@@ -217,14 +240,22 @@ class RedditChannel(Channel):
         if "s" in segs[2:3]:  # /r/sub/s/<code> share link: let Reddit resolve it
             f = await self.fetch(url, archive=False)
             path, segs = _path(f.url), [s for s in _path(f.url).split("/") if s]
-        if "comments" in segs:
+        if (urlsplit(url).hostname or "") in ("i.redd.it", "v.redd.it", "preview.redd.it"):
+            segs = []  # an image or a video, not a post
+        if post_id := _thread_id(segs):
             try:
                 data, f = await self._json(path, "limit=200&sort=top")
+                fields = parse_thread(data)
             except WireFetchError:
-                return await self._arctic_thread(url, segs[segs.index("comments") + 1])
-            return self.doc(f, url, **parse_thread(data))
-        if segs[:1] in (["r"], ["user"], ["u"]):
-            return await self.feed("/".join(segs), limit=25)
+                f, fields = await self._arctic_thread(url, post_id)
+            if not include_comments:
+                fields["comments"] = []
+            return self.doc(f, url, **fields)
+        tail = segs[2] if len(segs) > 2 else ""
+        if segs[:1] == ["r"] and len(segs) > 1 and (not tail or tail in _SORTS):
+            return await self.feed(f"r/{segs[1]}", sort=tail or "hot", limit=25)
+        if segs[:1] in (["user"], ["u"]) and len(segs) > 1 and (not tail or tail in _USER_TABS):
+            return await self.feed("/".join(segs[:3]), limit=25)
         return await self.ctx.channel("web").read(url, query=query, section=section)
 
     async def search(self, query, *, limit=5, sort="relevance", since=None):
@@ -300,7 +331,7 @@ class RedditChannel(Channel):
                 {"data": {"children": tree}}]  # fmt: skip
         fields = parse_thread(data)
         fields["metadata"]["source"] = ARCTIC_NOTE
-        return self.doc(f, url, **fields)
+        return f, fields
 
     async def subreddits_for(self, query: str, n: int = 3) -> list[str]:
         """Dedicated-subreddit discovery: subreddits whose names start with a topic word."""
@@ -355,8 +386,8 @@ class RedditChannel(Channel):
     async def feed(self, target, *, sort="hot", limit=10):
         t = target.strip().strip("/").removeprefix("https://www.reddit.com/")
         if t.startswith(("u/", "user/", "@")):
-            user = t.split("/", 1)[-1].lstrip("@")
-            path, title = f"/user/{user}/submitted", f"u/{user}"
+            user, _, tab = t.split("/", 1)[-1].lstrip("@").partition("/")
+            path, title = f"/user/{user}/{tab or 'submitted'}", f"u/{user}"
         else:
             sub = t.removeprefix("r/").split("/")[0]
             path, title = f"/r/{sub}/{sort}", f"r/{sub} · {sort}"

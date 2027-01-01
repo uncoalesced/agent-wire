@@ -22,6 +22,7 @@ MODULES = {
     "fediverse": "tier2_pro.fediverse",
     "archive": "tier2_pro.archive_bypass",
     "polymarket": "tier2_pro.polymarket",
+    "predictasiax": "tier2_pro.predictasiax",
     "news": "tier2_pro.news",
     "stocktwits": "tier2_pro.stocktwits",
     "devto": "tier2_pro.devto",

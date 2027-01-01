@@ -1,7 +1,8 @@
 """Xiaoyuzhou (小宇宙) podcasts: episode show notes, audio URL, optional transcript; podcast feeds."""
 
+import asyncio
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from agent_wire.channels.base import (
     Channel,
@@ -40,26 +41,28 @@ class XiaoyuzhouChannel(Channel):
         if re.search(r"/podcast/", urlsplit(url).path):
             return await self.feed(url)
         f = await self.fetch(url, archive=False)
-        info = parse_episode(page_props(f.text))
+        info = await asyncio.to_thread(lambda: parse_episode(page_props(f.text)))
         audio = info["metadata"].get("audio")
         if audio and audio_transcriber.enabled():
             try:
                 transcript = await audio_transcriber.transcribe(self.ctx.pool, audio)
                 info["body"] += f"\n\n## Transcript\n{transcript}"
-            except audio_transcriber.TranscriptionUnavailable as e:
-                info["body"] += f"\n\n_Transcript unavailable: {e}_"
+            except Exception as e:  # noqa: BLE001 - the show notes are still worth having
+                info["body"] += f"\n\n_Transcript unavailable: {str(e) or type(e).__name__}_"
         return self.doc(f, url, **info)
 
     async def feed(self, target, *, sort="hot", limit=10):
         url = (
             target
             if target.startswith("http")
-            else f"https://www.xiaoyuzhoufm.com/podcast/{target}"
+            else f"https://www.xiaoyuzhoufm.com/podcast/{quote(target, safe='')}"
         )
         f = await self.fetch(url, archive=False)
-        props = page_props(f.text)
+        props = await asyncio.to_thread(page_props, f.text)
         pod = props.get("podcast") or {}
         episodes = pod.get("episodes") or props.get("episodes") or []
+        if not pod and not episodes:
+            raise WireUnsupported("xiaoyuzhou podcast data missing")
         items = [{"title": e.get("title"), "url": f"https://www.xiaoyuzhoufm.com/episode/{e.get('eid')}",
                   "meta": [(e.get("pubDate") or "")[:10], f"{(e.get('duration') or 0) // 60}m"],
                   "snippet": e.get("description") or ""} for e in episodes[:limit]]  # fmt: skip

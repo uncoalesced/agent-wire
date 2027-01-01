@@ -5,9 +5,11 @@ of private, loopback or link-local addresses are refused whatever the environmen
 must present a bearer credential unless the server listens on loopback only.
 """
 
+import asyncio
 import hmac
 import ipaddress
 import os
+import sys
 from collections.abc import Callable
 
 from agent_wire.auth.cookie_vault import CookieVault
@@ -84,9 +86,16 @@ def build_authenticator(token, issuer=None, audience=None, jwks_uri=None, jwks_f
     return lambda presented: static(presented) or oauth(presented)
 
 
+# The operator's own access: callers of a remote server must not spend or ride on any of it.
+OPERATOR_ENV = (ALLOW_ENV, "GITHUB_TOKEN", "GH_TOKEN", "REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET",
+                "EXA_API_KEY", "WIRE_TRANSCRIBE_API_KEY")  # fmt: skip
+
+
 def lock_down_environment() -> None:
-    """Private-address access can never be switched on for a remote server."""
-    os.environ.pop(ALLOW_ENV, None)
+    """Private addresses and the operator's keys can never be switched on for a remote server."""
+    for name in OPERATOR_ENV:
+        os.environ.pop(name, None)
+    os.environ["WIRE_NO_GH_CLI"] = "1"
 
 
 class BearerAuth:
@@ -107,7 +116,8 @@ class BearerAuth:
                 if scheme.lower() == "bearer":
                     presented = rest.strip()
                 break
-        caller = self.authenticate(presented) if presented else None
+        # On a thread: checking an OAuth token may fetch the issuer's keys.
+        caller = await asyncio.to_thread(self.authenticate, presented) if presented else None
         if caller is None:
             await send({"type": "http.response.start", "status": 401, "headers": [
                 (b"content-type", b"text/plain; charset=utf-8"),
@@ -129,6 +139,12 @@ def serve_remote(mcp, *, host: str, port: int, authenticate: Authenticator | Non
         raise RemoteConfigError(
             f"refusing to listen on {host} without authentication: set --token (or {TOKEN_ENV})"
         )
+    if authenticate is None and any(not is_loopback(h) for h in allowed_hosts or ()):
+        print("agent-wire: warning: no token is set, so anyone who can reach "
+              f"{', '.join(allowed_hosts)} can use this server", file=sys.stderr)  # fmt: skip
+    # A call whose caller cannot be identified is refused, not treated as the local user.
+    mcp.wire.require_caller = authenticate is not None
     middleware = [Middleware(BearerAuth, authenticate=authenticate)] if authenticate else None
     mcp.run(transport="http", host=host, port=port, show_banner=False, middleware=middleware,
-            allowed_hosts=allowed_hosts, allowed_origins=allowed_origins)  # fmt: skip
+            host_origin_protection=True, allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins)  # fmt: skip

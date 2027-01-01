@@ -1,5 +1,7 @@
 """Boss Zhipin job descriptions (heavy anti-bot: local session or the stage-4 browser usually needed)."""
 
+import asyncio
+
 from selectolax.lexbor import LexborHTMLParser
 
 from agent_wire.channels.base import Channel, WireUnsupported, html_to_markdown
@@ -29,7 +31,7 @@ class BossZhipinChannel(Channel):
 
     async def read(self, url, *, query=None, section=None, include_comments=True):
         f = await self.fetch(url, archive=False)
-        return self.doc(f, url, **parse_job(f.text))
+        return self.doc(f, url, **await asyncio.to_thread(parse_job, f.text))
 
 
 CHANNEL = BossZhipinChannel

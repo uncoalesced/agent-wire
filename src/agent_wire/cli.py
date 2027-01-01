@@ -1,6 +1,7 @@
 """`wire` CLI: serve the MCP server, run the tools from a shell, install into clients, manage logins."""
 
 import asyncio
+import os
 import re
 import sys
 from pathlib import Path
@@ -67,12 +68,15 @@ def serve(
         bool,
         typer.Option(help="anonymous HTTPS-fronted mode for ChatGPT, Gemini Enterprise, Copilot"),
     ] = False,
-    host: Annotated[str, typer.Option(help="bind address (remote mode)")] = "127.0.0.1",
+    host: Annotated[
+        str | None, typer.Option(help="bind address (remote mode; default 127.0.0.1)")
+    ] = None,
     token: Annotated[
         str | None, typer.Option(help="require this bearer token (or set WIRE_TOKEN)")
     ] = None,
     allowed_host: Annotated[
-        list[str] | None, typer.Option(help="extra Host header to accept (remote mode)")
+        list[str] | None,
+        typer.Option(help="public host name clients use, e.g. of your tunnel (remote mode)"),
     ] = None,
     allowed_origin: Annotated[
         list[str] | None, typer.Option(help="extra Origin to accept (remote mode)")
@@ -103,12 +107,22 @@ def serve(
             )
             rm.lock_down_environment()
             server = create_server(profile, code_mode=code_mode, remote=True, autonomous=autonomous)
-            rm.serve_remote(server, host=host, port=port, authenticate=authenticate,
+            rm.serve_remote(server, host=host or "127.0.0.1", port=port, authenticate=authenticate,
                             allowed_hosts=allowed_host, allowed_origins=allowed_origin)  # fmt: skip
         except (rm.RemoteConfigError, PolicyError) as e:
             typer.echo(f"error: {e}", err=True)
             raise typer.Exit(2) from e
         return
+    remote_only = {"--host": host, "--token": token, "--allowed-host": allowed_host,
+                   "--allowed-origin": allowed_origin, "--oauth-issuer": oauth_issuer,
+                   "--oauth-audience": oauth_audience, "--jwks-uri": jwks_uri,
+                   "--jwks-file": jwks_file}  # fmt: skip
+    if given := [flag for flag, value in remote_only.items() if value]:
+        typer.echo(f"error: {', '.join(given)} only work with --remote", err=True)
+        raise typer.Exit(2)
+    if transport != "stdio" and os.environ.get("WIRE_TOKEN"):
+        typer.echo("warning: WIRE_TOKEN is ignored without --remote; this server has no "
+                   "authentication", err=True)  # fmt: skip
     try:
         server = create_server(profile, code_mode=code_mode, autonomous=autonomous)
     except PolicyError as e:
@@ -118,7 +132,9 @@ def serve(
         server.run(show_banner=False)
     else:
         # No auth on these transports: bind to loopback only, never all interfaces.
-        server.run(transport=transport, host="127.0.0.1", port=port, show_banner=False)
+        # The Host check stops a web page from reaching it through DNS rebinding.
+        server.run(transport=transport, host="127.0.0.1", port=port, show_banner=False,
+                   host_origin_protection=True)  # fmt: skip
 
 
 @app.command()

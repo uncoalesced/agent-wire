@@ -3,7 +3,14 @@
 import re
 from urllib.parse import urlsplit
 
-from agent_wire.channels.base import Channel, WireUnsupported, assigned_json, compact_count, ts
+from agent_wire.channels.base import (
+    Channel,
+    WireUnsupported,
+    assigned_json,
+    compact_count,
+    on_host,
+    ts,
+)
 from agent_wire.models import WireComment
 
 _NOTE = re.compile(r"/(?:explore|discovery/item|search_result)/([0-9a-f]{24})")
@@ -43,6 +50,9 @@ class XiaohongshuChannel(Channel):
         f = await self.fetch(
             url, archive=False
         )  # login-only channel: local session attached if present
+        if on_host(url, "xhslink.com") and on_host(f.url, "xiaohongshu.com"):
+            # Sessions are saved per site, so only a request for the note itself can use one.
+            f = await self.fetch(f.url, archive=False)
         m = _NOTE.search(urlsplit(f.url).path) or _NOTE.search(urlsplit(url).path)
         if not m:
             raise WireUnsupported("xiaohongshu: expected an /explore/<note id> URL")

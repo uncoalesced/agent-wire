@@ -10,6 +10,7 @@ no page text at all, only what agent-wire did and where: `wire alerts show <id>`
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from agent_wire.shield.events import T2, TIER_NAMES, Alert, host_of, sanitize
 
 NOTIFY_ENV = "WIRE_SHIELD_NOTIFY"  # "0" turns desktop notifications off
 HOST_COOLDOWN_S = 60.0
+_HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+|\[?[0-9a-f:.]+\]?|localhost", re.IGNORECASE)
 MAX_PER_MINUTE = 5
 
 _WIN_SCRIPT = (
@@ -41,7 +43,8 @@ _MAC_SCRIPT = (
 
 def describe(a: Alert) -> str:
     """One trusted line about an alert. No page text: only what agent-wire did and where."""
-    where = host_of(a.url) or a.channel or a.tool or "a page"
+    host = host_of(a.url) or ""  # a redirect target can hold a sentence instead of a host
+    where = (host if _HOST.fullmatch(host) else "") or a.channel or a.tool or "a page"
     return f"{a.technique} {a.action} on {where}"
 
 
@@ -52,8 +55,10 @@ def stderr_line(a: Alert, alert_id: int | None) -> str:
 
 def _argv(title: str, body: str) -> tuple[list[str], dict[str, str]] | None:
     if sys.platform == "win32":
-        ps = shutil.which("powershell") or shutil.which("pwsh")
-        if not ps:
+        # By full path: a lookup by name would try a powershell.exe in the current folder first.
+        ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+                          "WindowsPowerShell", "v1.0", "powershell.exe")  # fmt: skip
+        if not os.path.exists(ps):
             return None
         env = {**os.environ, "WIRE_ALERT_TITLE": title, "WIRE_ALERT_BODY": body}
         return [ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
@@ -71,16 +76,17 @@ class Notifier:
     def __init__(self, enabled: bool | None = None, stderr: bool = True):
         self.enabled = os.environ.get(NOTIFY_ENV, "1") != "0" if enabled is None else enabled
         self.stderr = stderr
-        self._host_last: dict[str, float] = {}
+        self._host_last: dict[tuple[str, int], float] = {}
         self._sent: list[float] = []
 
-    def _allow(self, host: str, now: float) -> bool:
-        if now - self._host_last.get(host, -HOST_COOLDOWN_S) < HOST_COOLDOWN_S:
+    def _allow(self, host: str, tier: int, now: float) -> bool:
+        key = (host, tier)  # a high-risk alert is not silenced by an ordinary one before it
+        if now - self._host_last.get(key, -HOST_COOLDOWN_S) < HOST_COOLDOWN_S:
             return False
         self._sent = [t for t in self._sent if now - t < 60]
         if len(self._sent) >= MAX_PER_MINUTE:
             return False
-        self._host_last[host] = now
+        self._host_last[key] = now
         self._sent.append(now)
         return True
 
@@ -88,7 +94,7 @@ class Notifier:
         """Deliver one alert; True when a desktop notification was launched."""
         if self.stderr:
             print(stderr_line(a, alert_id), file=sys.stderr, flush=True)
-        if not self.enabled or not self._allow(host_of(a.url) or a.tool, time.monotonic()):
+        if not self.enabled or not self._allow(host_of(a.url) or a.tool, a.tier, time.monotonic()):
             return False
         title = "agent-wire: " + ("high-risk request refused" if a.tier >= T2
                                   else "prompt injection on a page")  # fmt: skip

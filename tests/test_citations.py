@@ -62,7 +62,11 @@ class FakePool:
 
 def check(routes, url, quote=None, pool=None, check_quotes=True):
     waterfall = FakeWaterfall(routes)
-    result = run(Checker(waterfall, pool).check(Citation(url, quote), check_quotes=check_quotes))
+    result = run(
+        Checker(waterfall, pool).check(
+            Citation(url, [quote] if quote else []), check_quotes=check_quotes
+        )
+    )
     return result, waterfall
 
 
@@ -92,8 +96,8 @@ def test_extract_markdown_and_bare_links_dedup_and_quotes():
         "https://blog.example.com/a/b",
         "https://en.wikipedia.org/wiki/Rust_(programming_language)",
     ]
-    assert cites[0].quote == "shipped version 2.0 today with a new"
-    assert cites[1].quote is None
+    assert cites[0].quotes == ["shipped version 2.0 today with a new"]
+    assert cites[1].quotes == []
 
 
 def test_normalize_url_ignores_noise_but_keeps_real_query():
@@ -102,10 +106,12 @@ def test_normalize_url_ignores_noise_but_keeps_real_query():
     assert n("https://example.com/x?id=1") != n("https://example.com/x?id=2")
 
 
-def test_quote_found_exact_fuzzy_and_missing():
+def test_quote_found_exact_words_only():
     body = "The Rust team shipped version 2.0 today, with a new borrow checker and faster builds."
     assert citations.quote_found("shipped version 2.0 today with a new borrow checker", body)
-    assert citations.quote_found("the rust team shipped version 2 today with a new checker", body)
+    assert not citations.quote_found(
+        "the rust team shipped version 2 today with a new checker", body
+    )
     assert not citations.quote_found("Rust was abandoned by its maintainers last year", body)
 
 
@@ -151,9 +157,20 @@ def test_dead_link_without_archive_is_dead_with_replacement_hint():
     assert 'wire_search(query="old post example.com")' in out and "sub-agent" in out
 
 
-def test_unreachable_host_is_dead():
-    c, _ = check({}, "https://nope.invalid/x", pool=FakePool(archived=False))
-    assert c.verdict == "DEAD" and c.status is None and c.note == "unreachable"
+def no_host(url, kw):
+    from agent_wire.engine.errors import WireFetchError
+
+    raise WireFetchError(f"{url}: all waterfall stages failed (stage 1: WireDNSError)")
+
+
+def test_only_a_missing_host_is_dead_without_a_status():
+    url, pool = "https://nope.example/x", FakePool(archived=False)
+    c, _ = check({"nope.example": no_host}, url, pool=pool)
+    assert c.verdict == "DEAD" and c.status is None and c.note == "no such host"
+    c, _ = check({}, url, pool=pool)  # a reset or a TLS error
+    assert c.verdict == "UNREACHABLE"
+    c, _ = check({"nope.example": no_host}, url, pool=FakePool(limited=True, cdx_down=True))
+    assert c.verdict == "UNREACHABLE"  # the archive is out of reach too: it may be our network
 
 
 def test_bot_blocked_page_is_blocked_not_dead():
@@ -184,7 +201,7 @@ def test_long_article_about_404_errors_is_not_soft_404():
 def test_quote_missing_and_quote_check_can_be_skipped():
     url = "https://example.com/rust"
     c, _ = check({"example.com": page(ARTICLE)}, url, quote="Rust is being discontinued now")
-    assert c.verdict == "QUOTE_MISSING" and c.quote
+    assert c.verdict == "QUOTE_MISSING" and c.missing
     c, _ = check({"example.com": page(ARTICLE)}, url, quote="Rust is being discontinued now",
                  check_quotes=False)  # fmt: skip
     assert c.verdict == "OK"

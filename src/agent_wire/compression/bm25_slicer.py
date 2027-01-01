@@ -1,19 +1,29 @@
 """Query-aware BM25 + social-signal block ranking that packs the best blocks into a token budget."""
 
+import hashlib
 import math
 import os
 import re
 from collections import Counter
 from functools import cache
+from pathlib import Path
 
 import tiktoken
 
-from agent_wire.config import init_wire_home
+from agent_wire.compression.dam_formatter import format_comments
+from agent_wire.config import init_wire_home, pq_only
 from agent_wire.models import WireComment
 
 HEADER_TOKENS = 200
 K1, B = 1.5, 0.75
 W_ACCEPTED, W_OP = 3.0, 1.5
+
+OFFLINE_ENV = "WIRE_OFFLINE"  # set by `wire selftest`: never download the token table
+# tiktoken names its cached copy after the address it came from.
+_BPE_FILE = hashlib.sha1(
+    b"https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+    usedforsecurity=False,
+).hexdigest()
 
 _WORD = re.compile(r"\w+")
 _HEADING_ONLY = re.compile(r"#{1,6}\s+[^\n]*")
@@ -44,7 +54,10 @@ class ApproxEncoding:
 def _encoding() -> "tiktoken.Encoding | ApproxEncoding":
     # tiktoken caches its BPE file in the OS temp dir by default; keep it in WIRE_HOME instead.
     cache_dir = init_wire_home() / "tiktoken"
-    os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(cache_dir))
+    cached = Path(os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(cache_dir))) / _BPE_FILE
+    offline = os.environ.get(OFFLINE_ENV) == "1" or pq_only()  # tiktoken brings its own client
+    if offline and not cached.is_file():
+        return ApproxEncoding()
     try:
         try:
             return tiktoken.get_encoding("o200k_base")
@@ -129,29 +142,27 @@ def bm25_scores(blocks: list[str], query: str) -> list[float]:
     return scores
 
 
-def select(costs: list[int], scores: list[float], budget: int) -> list[int]:
-    """Greedy pack by score (ties keep document order); returns kept indices in document order."""
+MIN_CUT = 50  # tokens: less than this of an oversized item is not worth keeping
+
+
+def _pack(costs: list[int], scores: list[float], budget: int) -> tuple[list[int], int | None, int]:
+    """Greedy pack by score (ties keep document order), but an item too big for the whole budget is cut to
+    what is left instead of dropped. Returns (kept indices, index to cut, tokens for it)."""
     kept, used = [], 0
     for i in sorted(range(len(costs)), key=lambda i: -scores[i]):
+        if costs[i] > budget and budget - used >= min(MIN_CUT, budget) > 0:
+            return sorted([*kept, i]), i, budget - used
         if used + costs[i] <= budget:
             kept.append(i)
             used += costs[i]
-    return sorted(kept)
-
-
-def _oversized_best(costs: list[int], scores: list[float], budget: int) -> int | None:
-    """Index of the top-ranked item when it has signal but is too big for `budget`."""
-    if not costs or budget <= 0:
-        return None
-    best = max(range(len(costs)), key=lambda i: (scores[i], -i))
-    return best if scores[best] > 0 and costs[best] > budget else None
+    return sorted(kept), None, 0
 
 
 def slice_text(text: str, query: str | None = None, max_tokens: int = 3000) -> str:
     if count_tokens(text) <= max_tokens:
         return text
     blocks = split_blocks(text)
-    if len(blocks) == 1:
+    if len(blocks) <= 1:
         return truncate_tokens(text, max_tokens)
 
     # Always keep the lead (title / TL;DR / first ~200 tokens), even if it isn't query-relevant.
@@ -171,9 +182,9 @@ def slice_text(text: str, query: str | None = None, max_tokens: int = 3000) -> s
     rest = blocks[lead:]
     scores = bm25_scores(rest, query or "")
     room = max_tokens - used
-    if (big := _oversized_best(costs[lead:], scores, room)) is not None:
-        return "\n\n".join([*blocks[:lead], truncate_tokens(rest[big], room - 1)])
-    kept = select(costs[lead:], scores, room)
+    kept, big, left = _pack(costs[lead:], scores, room)
+    if big is not None:
+        rest[big] = truncate_tokens(rest[big], left - 1)
     return "\n\n".join(blocks[:lead] + [rest[i] for i in kept])
 
 
@@ -191,8 +202,17 @@ def rank_comments(
         bm[i] + W_ACCEPTED * c.is_accepted + W_OP * c.is_op + math.log1p(max(0, c.score))
         for i, c in enumerate(comments)
     ]
-    costs = [count_tokens(t) for t in texts]
-    if (big := _oversized_best(costs, scores, max_tokens)) is not None:
-        c = comments[big]
-        return [c.model_copy(update={"body": truncate_tokens(c.body, max_tokens), "replies": []})]
-    return [comments[i] for i in select(costs, scores, max_tokens)]
+    # As printed: author and score lines and the newline count too.
+    costs = [count_tokens(format_comments([c])) + 1 for c in comments]
+    kept, big, left = _pack(costs, scores, max_tokens)
+    out = []
+    for i in kept:
+        c = comments[i]
+        if i == big:  # keep what fits of it, then the best of its replies
+            head = count_tokens(format_comments([c.model_copy(update={"body": "", "replies": []})]))
+            body = truncate_tokens(c.body, max(left - head, 1))
+            room = left - head - count_tokens(body)
+            replies = rank_comments(c.replies, query, room) if c.replies and room > 0 else []
+            c = c.model_copy(update={"body": body, "replies": replies})
+        out.append(c)
+    return out

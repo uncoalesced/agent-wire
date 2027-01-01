@@ -4,19 +4,21 @@ import asyncio
 import os
 from urllib.parse import parse_qs, quote_plus, urlsplit
 
-from curl_cffi.requests.exceptions import RequestException
 from selectolax.lexbor import LexborHTMLParser
 
 from agent_wire.channels.base import Channel
 from agent_wire.engine.waterfall import WireFetchError
-from agent_wire.firewall.outbound_privacy import parse_json
+from agent_wire.firewall.outbound_privacy import parse_json, scrub
 from agent_wire.models import WireSearchHit
 
 ENGINE_TIMEOUT_S = 8
 
 
 def url_key(url: str) -> str:
-    p = urlsplit(url)
+    try:
+        p = urlsplit(url)
+    except ValueError:  # http://[abc: still one hit, just not a mergeable one
+        return url
     host = (p.hostname or "").removeprefix("www.")
     return f"{host}{p.path.rstrip('/')}{'?' + p.query if p.query else ''}"
 
@@ -62,8 +64,8 @@ def parse_ddg_lite(html: str) -> list[WireSearchHit]:
 def parse_brave(html: str) -> list[WireSearchHit]:
     hits = []
     for res in LexborHTMLParser(html).css('div.snippet[data-type="web"], #results .snippet'):
-        a = res.css_first("a[href^='http']")
-        if not a:
+        a = res.css_first("a[href]")  # the result's own link; later ones are sub-links
+        if not a or not (a.attributes["href"] or "").startswith("http"):
             continue
         title = res.css_first(".title, .snippet-title, .search-snippet-title")
         desc = res.css_first(".snippet-description, .generic-snippet .content, .snippet-content")
@@ -108,17 +110,28 @@ class SearchChannel(Channel):
         return f.text
 
     async def _ddg(self, query: str) -> list[WireSearchHit]:
-        hits = parse_ddg_html(
-            await self._html(f"https://html.duckduckgo.com/html/?q={quote_plus(query)}")
-        )
-        return hits or parse_ddg_lite(
-            await self._html(f"https://lite.duckduckgo.com/lite/?q={quote_plus(query)}")
-        )
+        blocked = None
+        for url, parse in (("https://html.duckduckgo.com/html/", parse_ddg_html),
+                           ("https://lite.duckduckgo.com/lite/", parse_ddg_lite)):  # fmt: skip
+            try:
+                f = await self.fetch(f"{url}?q={quote_plus(query)}", archive=False, browser=False)
+            except WireFetchError as e:
+                blocked = e
+                continue
+            if hits := parse(f.text):
+                return hits
+            if f.status == 202 or "anomaly-modal" in f.text:  # its bot check answers 202
+                blocked = WireFetchError(f"asked for a bot check (HTTP {f.status})")
+        if blocked:
+            raise blocked
+        return []
 
     async def _brave(self, query: str) -> list[WireSearchHit]:
-        return parse_brave(
-            await self._html(f"https://search.brave.com/search?q={quote_plus(query)}&source=web")
-        )
+        html = await self._html(f"https://search.brave.com/search?q={quote_plus(query)}&source=web")
+        hits = parse_brave(html)
+        if not hits and 'href="/go/v1/' in html:
+            raise WireFetchError("answered, but hides the addresses of its results")
+        return hits
 
     async def _searxng(self, query: str) -> list[WireSearchHit]:
         base = os.environ["WIRE_SEARXNG_URL"].rstrip("/")
@@ -150,13 +163,25 @@ class SearchChannel(Channel):
         if os.environ.get("EXA_API_KEY"):
             engines.append(self._exa)
 
+        failed = []
+
         async def safe(engine):
             try:
                 return await asyncio.wait_for(engine(query), ENGINE_TIMEOUT_S)
-            except (TimeoutError, RequestException, WireFetchError, ValueError, KeyError):
-                return []  # one engine down must not sink the search
+            except Exception as e:  # noqa: BLE001 - one engine down must not sink the search
+                why = "timed out" if isinstance(e, TimeoutError) else scrub(str(e))[:120]
+                failed.append(f"{engine.__name__.strip('_')}: {why or type(e).__name__}")
+                return []
 
-        return fuse(await asyncio.gather(*(safe(e) for e in engines)), limit)
+        found = await asyncio.gather(*(safe(e) for e in engines))
+        if failed and not any(found):  # blocked is not the same as nothing found
+            which = "every search engine failed" if len(failed) == len(engines) else (
+                "no results, and not every search engine answered")  # fmt: skip
+            raise WireFetchError(
+                f"{which} ({'; '.join(failed)}). Set WIRE_SEARXNG_URL to a SearXNG instance or "
+                "EXA_API_KEY to add one that does not block this address"
+            )
+        return fuse(found, limit)
 
 
 CHANNEL = SearchChannel

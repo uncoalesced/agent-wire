@@ -8,6 +8,7 @@ Python (that keeps its CPU limit enforceable) and `Promise.all` fans calls out i
 import asyncio
 import json
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +31,10 @@ class Limits:
 
 
 DEFAULT_LIMITS = Limits()
+# shortcut: a script stuck inside one native call keeps its thread until that call returns, so the
+# number of live threads is capped; run scripts in a killable subprocess if this is ever reached.
+MAX_LIVE = 8
+_live = threading.BoundedSemaphore(MAX_LIVE)
 
 
 @dataclass(slots=True)
@@ -139,6 +144,9 @@ async def run(
     code: str, host: HostCall, names: tuple[str, ...], limits: Limits = DEFAULT_LIMITS
 ) -> Outcome:
     out = Outcome()
+    if not _live.acquire(blocking=False):
+        out.error = f"BusyError: {MAX_LIVE} scripts are already running; try again shortly"
+        return out
     # QuickJS is synchronous and not thread-safe: every touch of the context happens on this one
     # worker thread (so a busy loop blocks only the worker, not the server's event loop).
     loop = asyncio.get_running_loop()
@@ -185,53 +193,55 @@ async def run(
             tasks[asyncio.create_task(host(name, args))] = call_id
 
     try:
-        async with asyncio.timeout(limits.wall_s):
-            await off(setup)
-            while True:
-                drained, state = await off(pump)
-                start_queued(drained)
-                if state:
-                    break
-                if not tasks:
-                    raise _Abort("Error: script awaited a promise that never settles")
-                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                results = []
-                for task in done:
-                    call_id = tasks.pop(task)
-                    try:
-                        data, raw = task.result()
-                        out.raw_tokens += raw
-                        results.append((call_id, True, json.dumps(data, default=str)))
-                    except Exception as e:  # noqa: BLE001 - any host failure rejects only that promise
-                        results.append((call_id, False, _clean(f"{type(e).__name__}: {e}")))
-                await off(settle, results)
-        result = json.loads(state)
-        out.text = _clean(result["text"]) if result.get("text") is not None else None
-        if "error" in result:
-            line = result.get("line")
-            out.error = _clean(result["error"]) + (f" (line {line})" if line else "")
-            if "out of memory" in out.error:
-                out.error = _oom(limits)
-            elif result.get("oom"):  # `throw null` looks the same as a failed allocation
-                out.error += f" (if the script built large data, it may have hit its {limits.memory_bytes >> 20} MB memory limit)"
-    except TimeoutError:
-        out.error = f"TimeoutError: script ran longer than {limits.wall_s:g}s"
-    except quickjs.JSException as e:
-        out.error = _js_error(e, limits)
-    except _Abort as e:
-        out.error = str(e)
-    except Exception as e:  # noqa: BLE001 - whatever the script did, wire_run answers, never raises
-        out.error = f"Error: sandbox failed: {type(e).__name__}"
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)  # let channel cleanup run now
-    try:
-        logs = await asyncio.wait_for(off(lambda: js["hook"]["logs"]()), limits.cpu_s + 1)
-        out.logs = "\n".join(_clean(s) for s in json.loads(logs))[: limits.log_chars]
-    except Exception:  # noqa: BLE001, S110 - logs are best effort
-        pass
-    finally:
+        try:
+            async with asyncio.timeout(limits.wall_s):
+                await off(setup)
+                while True:
+                    drained, state = await off(pump)
+                    start_queued(drained)
+                    if state:
+                        break
+                    if not tasks:
+                        raise _Abort("Error: script awaited a promise that never settles")
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    results = []
+                    for task in done:
+                        call_id = tasks.pop(task)
+                        try:
+                            data, raw = task.result()
+                            out.raw_tokens += raw
+                            results.append((call_id, True, json.dumps(data, default=str)))
+                        except Exception as e:  # noqa: BLE001 - any host failure rejects only that promise
+                            results.append((call_id, False, _clean(f"{type(e).__name__}: {e}")))
+                    await off(settle, results)
+            result = json.loads(state)
+            out.text = _clean(result["text"]) if result.get("text") is not None else None
+            if "error" in result:
+                line = result.get("line")
+                out.error = _clean(result["error"]) + (f" (line {line})" if line else "")
+                if "out of memory" in out.error:
+                    out.error = _oom(limits)
+                elif result.get("oom"):  # `throw null` looks the same as a failed allocation
+                    out.error += f" (if the script built large data, it may have hit its {limits.memory_bytes >> 20} MB memory limit)"
+        except TimeoutError:
+            out.error = f"TimeoutError: script ran longer than {limits.wall_s:g}s"
+        except quickjs.JSException as e:
+            out.error = _js_error(e, limits)
+        except _Abort as e:
+            out.error = str(e)
+        except Exception as e:  # noqa: BLE001 - whatever the script did, wire_run answers, never raises
+            out.error = f"Error: sandbox failed: {type(e).__name__}"
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)  # let channel cleanup run now
+        try:
+            logs = await asyncio.wait_for(off(lambda: js["hook"]["logs"]()), limits.cpu_s + 1)
+            out.logs = "\n".join(_clean(s) for s in json.loads(logs))[: limits.log_chars]
+        except Exception:  # noqa: BLE001, S110 - logs are best effort
+            pass
+    finally:  # also when the caller gives up: a lost slot would never come back
         executor.submit(js.clear)  # frees the context on the thread that owns it
+        executor.submit(_live.release)  # runs only once the script has let go of the thread
         executor.shutdown(wait=False)
     return out

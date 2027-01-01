@@ -1,5 +1,6 @@
 """WeChat official-account articles (mp.weixin.qq.com) and Sogou WeChat search."""
 
+import asyncio
 import re
 from urllib.parse import quote
 
@@ -52,7 +53,7 @@ class WeChatChannel(Channel):
 
     async def read(self, url, *, query=None, section=None, include_comments=True):
         f = await self.fetch(url, headers={"User-Agent": WECHAT_UA}, archive=False)
-        return self.doc(f, url, **parse_article(f.text))
+        return self.doc(f, url, **await asyncio.to_thread(parse_article, f.text))
 
     async def search(self, query, *, limit=5, sort="relevance"):
         f = await self.fetch(

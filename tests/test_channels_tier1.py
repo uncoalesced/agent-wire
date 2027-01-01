@@ -1,9 +1,9 @@
 import asyncio
+import json
 import threading
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
-import orjson
 import pytest
 from conftest import FakePool, FakeVault, fetched
 
@@ -129,7 +129,7 @@ def test_vtt_rolling_dedupe_and_paragraphs():
 
 
 def test_json3_srt_and_xml_captions():
-    j = orjson.dumps({"events": [{"tStartMs": 0, "segs": [{"utf8": "a "}, {"utf8": "b"}]},
+    j = json.dumps({"events": [{"tStartMs": 0, "segs": [{"utf8": "a "}, {"utf8": "b"}]},
                                   {"tStartMs": 1500, "segs": [{"utf8": "\n"}]},
                                   {"tStartMs": 2000, "segs": [{"utf8": "c"}]}]})  # fmt: skip
     assert parse_captions(j) == [(0.0, "a b"), (2.0, "c")]
@@ -230,9 +230,9 @@ def test_rss_atom_jsonfeed():
     assert items[0]["summary"] == "Hello world" and items[0]["date"].year == 2025
     title, items = rss.parse_feed(ATOM)
     assert title == "Atom Blog" and items[0]["url"] == "https://a.example/1"
-    jf = orjson.dumps({"title": "JF", "items": [{"id": "1", "url": "https://j/1", "title": "T",
+    jf = json.dumps({"title": "JF", "items": [{"id": "1", "url": "https://j/1", "title": "T",
                                                   "content_text": "body"}]})  # fmt: skip
-    assert rss.parse_feed(jf)[1][0]["summary"] == "body"
+    assert rss.parse_feed(jf.encode())[1][0]["summary"] == "body"
 
 
 def test_rss_summary_prefers_description_over_empty_media_content():
@@ -251,7 +251,7 @@ def test_json_feed_converts_only_the_capped_items(monkeypatch):
     monkeypatch.setattr(rss, "html_text", lambda h: calls.append(h) or h)
     items = [{"id": str(i), "url": f"https://j/{i}", "title": "T", "content_html": "<p>x</p>"}
              for i in range(200)]  # fmt: skip
-    _, out = rss.parse_feed(orjson.dumps({"title": "JF", "items": items}))
+    _, out = rss.parse_feed(json.dumps({"title": "JF", "items": items}).encode())
     assert len(out) == rss.MAX_ITEMS == len(calls)
 
 
@@ -482,7 +482,7 @@ def test_youtube_videos_tab_fallback(make_ctx, run):
         "contentId": "abcdefghijk", "metadata": {"lockupMetadataViewModel": {"title": {"content": "Vectors"},
         "metadata": {"contentMetadataViewModel": {"metadataRows": [{"metadataParts": [
             {"text": {"content": "1.2M views"}}, {"text": {"content": "3 days ago"}}]}]}}}}}}]}  # fmt: skip
-    page = f"<script>var ytInitialData = {orjson.dumps(state).decode()};</script>"
+    page = f"<script>var ytInitialData = {json.dumps(state)};</script>"
     ctx = make_ctx(
         {"/channel/UCYO_jab_esuFRV4b17AJtAw/videos": fetched(page)}
     )  # no RSS route -> error
@@ -618,9 +618,7 @@ def test_x_syndication_timeline_parse():
     nd = {"props": {"pageProps": {"timeline": {"entries": [{"content": {"tweet": {
         "id_str": "5", "full_text": "hello", "favorite_count": 2, "user": {"screen_name": "a"},
         "created_at": "Wed Oct 10 20:19:24 +0000 2018"}}}]}}}}  # fmt: skip
-    html = (
-        f'<script id="__NEXT_DATA__" type="application/json">{orjson.dumps(nd).decode()}</script>'
-    )
+    html = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(nd)}</script>'
     assert x_twitter.parse_syndication_timeline(html)[0]["text"] == "hello"
 
 

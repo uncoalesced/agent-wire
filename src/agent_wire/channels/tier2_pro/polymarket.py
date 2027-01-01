@@ -66,9 +66,7 @@ class PolymarketChannel(Channel):
                              "meta": [f"${h.engagement['volume24h']:,} 24h"]} for h in hits])  # fmt: skip
             return self.doc(None, f"https://polymarket.com/search?q={quote(target)}",
                             title=f"Polymarket · {target}", body=body)  # fmt: skip
-        data, f = await self.fetch_json(
-            f"{GAMMA}/events?limit={limit}&active=true&closed=false&order=volume24hr&ascending=false"
-        )
+        data, f = await self._trending(limit)
         items = [{"title": e.get("title"), "url": EVENT + e.get("slug", ""),
                   "meta": [f"${int(float(e.get('volume24hr') or 0)):,} 24h"],
                   "snippet": " | ".join(event_summary(e, 2))} for e in data]  # fmt: skip
@@ -76,10 +74,13 @@ class PolymarketChannel(Channel):
             f, "https://polymarket.com/", title="Polymarket · trending", body=listing(items)
         )
 
-    async def trending_hits(self, limit=10) -> list[WireSearchHit]:
-        data, _ = await self.fetch_json(
+    async def _trending(self, limit: int):
+        return await self.fetch_json(
             f"{GAMMA}/events?limit={limit}&active=true&closed=false&order=volume24hr&ascending=false"
         )
+
+    async def trending_hits(self, limit=10) -> list[WireSearchHit]:
+        data, _ = await self._trending(limit)
         return [event_hit(e) for e in data]
 
     async def read(self, url, *, query=None, section=None, include_comments=True):

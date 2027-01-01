@@ -18,9 +18,12 @@ CORE = (
 )
 TECH = ("devto", "stackoverflow")
 ALL_SOURCES = (*CORE, *TECH, "arxiv", "stocktwits", "x", "lobsters")
+OPT_IN_SOURCES = ("predictasiax",)
+VALID_SOURCES = (*ALL_SOURCES, *OPT_IN_SOURCES)
 ALIASES = {"hn": "hackernews", "gh": "github", "yt": "youtube", "so": "stackoverflow",
            "bsky": "bluesky", "fediverse": "bluesky", "twitter": "x", "techmeme": "news",
-           "papers": "arxiv", "dev.to": "devto", "markets": "polymarket"}  # fmt: skip
+           "papers": "arxiv", "dev.to": "devto", "markets": "polymarket",
+           "pax": "predictasiax"}  # fmt: skip
 DEPTHS = {"quick": {"per_source": 5, "deep_reads": 0, "queries": 1},
           "default": {"per_source": 8, "deep_reads": 3, "queries": 1},
           "deep": {"per_source": 15, "deep_reads": 6, "queries": 2}}  # fmt: skip
@@ -131,7 +134,17 @@ class Plan:
 
 def terms(text: str) -> list[str]:
     words = re.findall(r"\w[\w+#.\-]*", text.lower())  # unicode letters, not just a-z
-    return [w.strip(".-") for w in words if w not in _STOP and len(w) > 1]
+    words = [w.strip(".-") for w in words if w not in _STOP]
+    return [w for w in words if len(w) > 1] or words  # a topic can be just "C" or "R"
+
+
+def has_term(term: str, text: str) -> bool:
+    """`term` as a word of lowercase `text`: "ai" is not in "email". Long words also match as a
+    prefix; scripts without spaces match anywhere."""
+    if not term.isascii():
+        return term in text
+    end = "" if len(term) > 4 else r"(?:s|es|lang|js|db|\d[\w.]*)?(?!\w)"
+    return re.search(rf"(?<!\w){re.escape(term)}{end}", text) is not None
 
 
 def is_tech(topic: str) -> bool:
@@ -157,9 +170,9 @@ def normalize_sources(sources) -> list[str] | None:
         key = ALIASES.get(s.strip().lower(), s.strip().lower())
         if key == "all":
             return list(ALL_SOURCES)
-        if key not in ALL_SOURCES:
+        if key not in VALID_SOURCES:
             raise ValueError(
-                f"unknown research source {s!r}; choose from: {', '.join(ALL_SOURCES)}"
+                f"unknown research source {s!r}; choose from: {', '.join(VALID_SOURCES)}"
             )
         out.append(key)
     return list(dict.fromkeys(out))
@@ -172,10 +185,14 @@ def make_plan(topic: str = "", *, days: int = 30, sources=None, mode: str = "aut
         raise ValueError(f"depth must be one of {', '.join(DEPTHS)}")
     days = max(1, min(int(days), 365))
     until = _as_of(as_of)
-    since = until - timedelta(days=days)
+    # The brief names the window by its first day, so that whole day is in it.
+    since = (until - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
     topic = (topic or "").strip()
     chosen = normalize_sources(sources)
 
+    github_user = (github_user or "").strip().lstrip("@").strip("/") or None
+    if github_user and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", github_user):
+        raise ValueError(f"not a GitHub user name: {github_user!r}")
     if mode == "auto":
         if github_user and not topic:
             mode = "person"
@@ -187,9 +204,11 @@ def make_plan(topic: str = "", *, days: int = 30, sources=None, mode: str = "aut
             mode = "topic"
     if mode not in ("topic", "compare", "discover", "person"):
         raise ValueError("mode must be auto, topic, compare, discover or person")
+    if mode == "person" and not github_user:
+        raise ValueError("mode person needs github_user")
 
     plan = Plan(topic=topic, mode=mode, days=days, since=since, until=until, depth=depth,
-                sources=[], github_user=github_user.lstrip("@") if github_user else None)  # fmt: skip
+                sources=[], github_user=github_user)  # fmt: skip
     plan.tickers = [t.upper() for t in _TICKER.findall(topic)]
     if mode == "compare":
         plan.subjects = [s.strip() for s in _VS.split(topic) if s.strip()][:4]

@@ -33,7 +33,9 @@
 
 **Agent Wire by uncoalesced.** On PyPI it's `agent-wire-cli`; the Claude plugin is `agent-wire`.
 
-agent-wire is an MCP server that lets an AI agent read the live web and 31 platform channels from your own machine (most need no login; the table under "Where it works" lists the few that do). Pages come back as small, clean text instead of raw HTML, your logins stay out of the model's context, and the common cases need no API keys. It's free, MIT licensed, and nothing is hosted.
+agent-wire is an MCP server that lets an AI agent read the live web and 32 platform channels from your own machine (most need no login; the table under "Where it works" lists the few that do). Pages come back as small, clean text instead of raw HTML, your logins stay out of the model's context, and the common cases need no API keys. It's free, MIT licensed, and nothing is hosted.
+
+**87% of the facts for 1.5% of the tokens.** Over 13 test pages, agent-wire kept 87% of the facts we looked for in about 1,600 tokens a page. A plain fetch kept 74% in about 107,000. [How we measured, and where it falls short](#token-efficiency).
 
 > [!NOTE]
 > It's young. If a site stops parsing, please open an issue with the URL.
@@ -46,9 +48,9 @@ People use it to ask what Reddit is saying about something today and get today's
 
 Ask an agent what people are saying about a library this week and you get an answer from training data that stopped months ago. Give it a fetch tool and it runs into four other problems.
 
-First, it gets blocked. In our own tests a plain fetch of Hacker News, Stack Overflow and Medium came back 419 or 403. Cloudflare sites answer with a "Just a moment..." page that no plain HTTP client can read. Reddit refuses anonymous JSON from many networks, including ours.
+First, it gets blocked. In our own tests a plain fetch of Stack Overflow, Medium and npm came back 403. Cloudflare sites answer with a "Just a moment..." page that no plain HTTP client can read. Reddit refuses anonymous JSON from many networks, including ours.
 
-Second, it reads far too much. One GitHub issue (uv #1495) is 197,594 tokens of HTML. A YouTube video page is about 533,000. The model pays for every one of those tokens and then has less room for the task.
+Second, it reads far too much. One GitHub issue (uv #1495) is about 149,000 tokens of HTML. A YouTube video page is about 506,000. The model pays for every one of those tokens and then has less room for the task.
 
 Third, it leaks. A tool that scrapes a logged-in page can hand your username, email and notifications to the model provider along with the content. Pages can also carry text a human never sees (`display:none` blocks, zero-width and Unicode tag characters) written to instruct your agent.
 
@@ -63,7 +65,7 @@ agent-wire is one warm async Python process on your machine. Routing, bot walls,
 - For blocked pages, every read goes through a four-stage waterfall: the site's own API, then browser-grade TLS and HTTP/2 fingerprints, then mirrors and the Wayback Machine, then a local headless browser if you installed one. It remembers which stage worked last for each site and starts there.
 - For too many tokens, pages are cut down before the model sees them. Hidden text is removed, sections and comments are ranked against your query (BM25, weighted by votes), tracking links are cleaned, and the result is packed as dense Markdown inside a token budget. Reading the same page twice returns only what changed.
 - For leaks, cookies come only from a local encrypted vault that you fill with `wire auth login <site>`. An early build attached a saved session during a test sweep without being asked, so now nothing reads your browsers on its own, not even on a 401. Account paths (`/messages`, `/settings`, `/billing`) are refused before a request leaves your machine, and tokens, cookies and private IPs are scrubbed from what comes back. Hidden text is stripped on the way in, and every result is wrapped as quoted, untrusted data.
-- For made-up sources, the skill tells the agent to write `[[UNSOURCED]]` after any claim it can't source. `wire_cite` then opens every cited link and reports which are dead, archived, soft 404s, bot-blocked or missing the quoted text. Those link checks are always anonymous, so a saved login is never sent to a page you only cited.
+- For made-up sources, the skill tells the agent to write `[[UNSOURCED]]` after any claim it can't source. `wire_cite` then opens every cited link and reports which are dead, archived, soft 404s, blocked or missing the quoted words. Those link checks are always anonymous, so a saved login is never sent to a page you only cited.
 - For many round trips, Code Mode lets the agent write one short script against a typed `wire.*` API. Only the script's return value comes back to the model.
 
 ## Installation
@@ -76,7 +78,7 @@ uvx agent-wire-cli install --client auto
 
 It finds the agent clients on your machine, shows what it will write, and asks first (`--yes` skips the question). Restart your agent afterwards. On PyPI the package is `agent-wire-cli`, because `agent-wire` was too close to an existing name. The shell command is `wire`.
 
-To pick one client, use `--client <name>`. Add `--dry-run` to see the changes first. Existing config is merged, never overwritten, and a JSON or TOML config file that doesn't parse is refused instead of replaced. Open your agent below.
+To pick one client, use `--client <name>`. Add `--dry-run` to see the changes first. Existing config is merged, never overwritten: other servers, and variables you added to ours, stay, and a JSON or TOML config file that doesn't parse is refused instead of replaced. Open your agent below.
 
 <details>
 <summary><b>Claude Code</b></summary>
@@ -139,7 +141,7 @@ args = ["agent-wire-cli", "serve"]
 <details>
 <summary><b>ChatGPT</b></summary>
 
-ChatGPT can't start a local process, so it reaches agent-wire over HTTPS. agent-wire runs in remote mode on your machine and you give ChatGPT a way to reach it. Remote mode is anonymous only: it leaves out `wire_me`, never opens your login vault, never attaches a saved session, and refuses to fetch private or loopback addresses. Nothing tied to your accounts or your network can be reached from outside.
+ChatGPT can't start a local process, so it reaches agent-wire over HTTPS. agent-wire runs in remote mode on your machine and you give ChatGPT a way to reach it. Remote mode is anonymous only: it leaves out `wire_me`, never opens your login vault, never attaches a saved session, and refuses to fetch private or loopback addresses. It also ignores your GitHub token, Exa key and other keys, and doesn't use the stage 4 browser. Nothing tied to your accounts or your network can be reached from outside.
 
 ```bash
 uvx agent-wire-cli install --client chatgpt
@@ -148,8 +150,10 @@ uvx agent-wire-cli install --client chatgpt
 This writes no files. It prints the connector values you need: the server URL, the transport (streamable HTTP) and the token if you set one. Then start the server:
 
 ```bash
-uvx agent-wire-cli serve --transport http --remote --port 8765
+uvx agent-wire-cli serve --transport http --remote --port 8765 --allowed-host <your public host name>
 ```
+
+`--allowed-host` is the name ChatGPT uses to reach the server. Requests that arrive under any other name are refused with a 421, which stops other websites from reaching it through your browser.
 
 Then, following OpenAI's guide for custom MCP servers:
 
@@ -175,7 +179,7 @@ uvx agent-wire-cli install --client gemini-enterprise
 This writes no files. It prints the values for the console form. Start the server:
 
 ```bash
-uvx agent-wire-cli serve --transport http --remote --port 8765
+uvx agent-wire-cli serve --transport http --remote --port 8765 --allowed-host <your public host name>
 ```
 
 Then make it reachable in one of two ways. A private server can be registered and routed through Agent Gateway, which also allows private certificate authorities. Or put the server behind a public HTTPS URL with a certificate from a publicly trusted CA, with OAuth 2.0 handled by a proxy in front of it. Don't choose **No authentication** on a public URL, because anyone who finds it could fetch pages through your connection.
@@ -335,11 +339,11 @@ uvx agent-wire-cli install --client copilot-enterprise
 This writes no files; it prints the connector values. Start the server behind your HTTPS endpoint and require a credential, either a static token or OAuth tokens from your tenant's identity provider (Microsoft Entra ID works: give its issuer, your app's audience and its JWKS URL):
 
 ```bash
-WIRE_TOKEN=<16+ characters> uvx agent-wire-cli serve --transport http --remote --port 8765
+WIRE_TOKEN=<16+ characters> uvx agent-wire-cli serve --transport http --remote --port 8765 --allowed-host <your public host name>
 ```
 
 ```bash
-uvx agent-wire-cli serve --transport http --remote --oauth-issuer https://login.microsoftonline.com/<tenant>/v2.0 --oauth-audience <app id> --jwks-uri https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
+uvx agent-wire-cli serve --transport http --remote --allowed-host <your public host name> --oauth-issuer https://login.microsoftonline.com/<tenant>/v2.0 --oauth-audience <app id> --jwks-uri https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys
 ```
 
 Then add it in Copilot Studio as an MCP connector (streamable HTTP, URL ending in `/mcp`). Your tenant's admin decides who may use it. For allow-lists, call budgets and an audit trail, see [ENTERPRISE.md](ENTERPRISE.md).
@@ -366,7 +370,7 @@ For small local models (Ollama, LM Studio, 8 GB GPUs) add `"--profile", "local"`
 uvx agent-wire-cli serve --transport http --port 8765
 ```
 
-Point the client at `http://127.0.0.1:8765/mcp`. This serves the full tool set, including `wire_me`, so keep it on localhost. To expose it beyond your machine, use `--remote` as in the ChatGPT section; remote mode refuses a non-loopback address unless a token or OAuth is set. Running it for a team? See [ENTERPRISE.md](ENTERPRISE.md).
+Point the client at `http://127.0.0.1:8765/mcp`. This serves the full tool set, including `wire_me`, so keep it on localhost. It answers only requests addressed to `127.0.0.1` or `localhost`. `--host`, `--token` and the OAuth flags need `--remote`, and the server refuses to start without it. To expose it beyond your machine, use `--remote` as in the ChatGPT section; remote mode refuses a non-loopback address unless a token or OAuth is set. Running it for a team? See [ENTERPRISE.md](ENTERPRISE.md).
 
 </details>
 
@@ -426,12 +430,14 @@ A few details that matter when something misbehaves:
 |---|---|
 | `wire_read(urls, query, section, include_comments, max_tokens, force)` | Reads up to 10 URLs at once. `query` keeps the parts that answer it, and `#L10-L50` and `#heading` anchors are honoured. Reading the same page again returns only what changed. |
 | `wire_search(query, platforms, limit, sort, auto_expand_top, max_tokens)` | Searches the web (DuckDuckGo and Brave, plus SearXNG or Exa if configured) or specific platforms, then reads the top hits in the same call. |
-| `wire_feed(platform, target, sort, limit)` | A subreddit, an `@user` timeline, GitHub trending, an arXiv category, a stock watchlist, an RSS feed. |
-| `wire_me(platform, target, limit)` | Your own posts, likes, bookmarks, notifications or stats, using a session you saved with `wire auth login`. |
-| `wire_research(topic, days, platforms, mode, depth, github_user, as_of, store, preflight, max_tokens)` | One cited brief of what people said about a topic in the last N days, an "A vs B" comparison, or (with an empty topic) what's trending. |
+| `wire_feed(platform, target, sort, limit, max_tokens)` | A subreddit, an `@user` timeline, GitHub trending, an arXiv category, a stock watchlist, an RSS feed. |
+| `wire_me(platform, target, limit, max_tokens)` | Your own posts, likes, bookmarks, notifications or stats, using a session you saved with `wire auth login`. |
+| `wire_research(topic, days, platforms, mode, depth, github_user, as_of, store, preflight, verify_links, max_tokens)` | One cited brief of what people said about a topic in the last N days, an "A vs B" comparison, or (with an empty topic) what's trending. |
 | `wire_cite(text, check_quotes)` | Checks the sources in an answer before it goes out. See [Citations](#citations-you-can-trust). |
 | `wire_run(code, max_tokens)` | [Code Mode](#code-mode): runs one sandboxed JavaScript script and returns only what the script returns. |
-| `wire_status(refresh)` | Channels, saved logins and which fetch stage each site needed. Answers in a few milliseconds. |
+| `wire_status(refresh)` | Channels, saved logins and which fetch stage each site needed. |
+
+An agent can ask for at most 25 search hits (50 feed items), 10 pages read per search and 20,000 tokens per answer.
 
 Every result is wrapped like this, so the model knows where the text came from and that it's quoted material:
 
@@ -468,8 +474,9 @@ X, LinkedIn, Xiaohongshu and Boss Zhipin are in the second row because they need
 The rough edges we know about:
 
 - Reddit blocks anonymous JSON from many networks. Search then uses Reddit's own search RSS, which is live but has no scores, and after that the [PullPush](https://pullpush.io) and [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archives. Threads and listings fall back to Arctic Shift. Both archives are free volunteer APIs. They capture posts shortly after they go up, so scores and comment counts lag the live site, and they slow down under load. For live data, set `REDDIT_CLIENT_ID` (a free "installed app" at reddit.com/prefs/apps) or log in with `wire auth login reddit.com`.
-- Cloudflare-protected pages, Zhihu, Xueqiu and Boss Zhipin often need the stage 4 browser: `uv tool install "agent-wire-cli[stealth]"`, then `playwright install chromium`. It renders the page headlessly, waits for a JS challenge to clear, and keeps its profile in `WIRE_HOME`. Cloudflare ties its clearance cookie to the browser, so repeat visits to such a site render again, about 10 seconds each.
+- Cloudflare-protected pages, Zhihu, Xueqiu and Boss Zhipin often need the stage 4 browser: `uv tool install "agent-wire-cli[stealth]"`, then `playwright install chromium`. It renders the page headlessly, waits for a JS challenge to clear, and starts with an empty profile every time. Cloudflare ties its clearance cookie to the browser, so repeat visits to such a site render again, about 10 seconds each.
 - arXiv's export API sometimes stalls. After 8 seconds, search asks OpenAlex, then arxiv.org's own search page, then Semantic Scholar.
+- DuckDuckGo and Brave refuse automated searches from some networks. When every search engine refuses, `wire_search` says so and names each one, instead of returning "no results". Your own SearXNG (`WIRE_SEARXNG_URL`) or an Exa key (`EXA_API_KEY`) gets around it.
 - Google News links are JavaScript redirects. agent-wire resolves them to the publisher's URL, so briefs link to the real article.
 - Bilibili search sometimes hits the site's risk control and fails for a while.
 - TikTok is not available in countries that block it. It's blocked from our network in India.
@@ -480,7 +487,7 @@ The full channel list:
 | | Channels |
 |---|---|
 | Everyday | web pages, web search, GitHub, Reddit, X/Twitter, YouTube, Hacker News and Lobsters, Stack Overflow and Stack Exchange, Wikipedia, RSS/Atom/JSON Feed |
-| Research and money | arXiv with Semantic Scholar, PyPI, npm, crates.io, Hugging Face, Yahoo Finance, NSE, Screener.in, CoinGecko, Polymarket, StockTwits, LinkedIn jobs and posts, Instagram, Facebook, Substack, Medium, dev.to, Bluesky, Mastodon, the Wayback Machine |
+| Research and money | arXiv with Semantic Scholar, PyPI, npm, crates.io, Hugging Face, Yahoo Finance, NSE, Screener.in, CoinGecko, Polymarket, PredictAsiaX, StockTwits, LinkedIn jobs and posts, Instagram, Facebook, Substack, Medium, dev.to, Bluesky, Mastodon, the Wayback Machine |
 | News | Google News search, the Techmeme river |
 | Chinese platforms | Bilibili, Xiaohongshu, WeChat articles, Zhihu, V2EX, Douyin, TikTok, Xiaoyuzhou, Xueqiu, Boss Zhipin |
 
@@ -488,56 +495,74 @@ The full channel list:
 
 Tokens are the cost an agent feels first: money on an API plan, rate limits on a subscription, and context that is no longer free for the actual task. agent-wire saves them in three places, and costs some in a fourth. Below, what we measured is separated from what we didn't.
 
-### What a page costs
+### What a page costs, and what you get for it
 
-On 2026-11-04 we read 16 pages from India, three times each, every time cold with a fresh `WIRE_HOME`, on the `dev` branch after v0.2.3 (commit `e7077af`). Tokens are counted with tiktoken (`o200k_base`), and the agent-wire count includes its header line, since that reaches the model too. "Plain fetch" is one ordinary GET with a browser user agent. [Jina Reader](https://jina.ai/reader/) is the free `r.jina.ai` endpoint with no key, which is what Agent-Reach uses first for web reads.
+A small answer is only good if it still holds what you needed, so we score both. For 13 pages we wrote down 7 to 10 facts each (3 for the Bluesky profile) from the page's own source, before any tool ran: 111 facts in all. A tool keeps a fact if the words are in its output. No model does the judging.
 
-| Page | Plain fetch | Jina Reader | agent-wire | Saved vs plain |
+On 2027-01-01 we read 16 pages from India, five times each, every time cold with a fresh `WIRE_HOME`. Tokens are counted with tiktoken (`o200k_base`), and the agent-wire count includes its header line, since that reaches the model too. "Plain fetch" is one ordinary GET with a browser user agent. [Jina Reader](https://jina.ai/reader/) is the free `r.jina.ai` endpoint with no key. agent-wire 0.2.5 is the release on PyPI, 0.2.6 is this one.
+
+| | Facts kept | Tokens per read, mean | Facts per 1,000 tokens | Time per read, mean (median, p90) |
 |---|---|---|---|---|
-| GitHub issue (uv #1495) | 184,922 | failed (403) | 2,066 | 99% |
-| GitHub repo README (uv) | 152,386 | failed (403) | 3,003 | 98% |
-| YouTube video page | 630,615 | failed (bot check) | 3,031 | 99.5% |
-| Wikipedia (Model Context Protocol) | 80,494 | 8,326 | 1,868 | 98% |
-| dev.to/t/ai | 56,834 | 12,290 | 1,017 | 98% |
-| Cloudflare blog post | 105,755 | 2,369 | 2,051 | 98% |
-| MDN Fetch API | 41,251 | 1,355 | 633 | 98% |
-| Bluesky profile | 15,673 | 142 | 756 | 95% |
-| Hacker News thread | 32,712 | 16,656 | 1,933 | 94% |
-| docs.python.org asyncio | 6,941 | 883 | 584 | 92% |
-| arXiv abstract (Attention Is All You Need) | 12,961 | 772 | 3,031 | 77% |
-| Stack Overflow question | blocked (403) | 25,821 | 2,211 | |
-| Medium post | blocked (403) | failed (403) | 2,827 | |
-| Reddit r/Python | blocked | failed (blocked) | 2,395 | |
-| npm package page (react) | blocked (403) | failed (CAPTCHA) | 123 | |
-| Cloudflare challenge page (nowsecure.nl) | challenge page | 52 | 87 | |
+| Plain fetch | 74% | 107,292 | 0.08 | 0.63 s (0.53, 1.29) |
+| Jina Reader | 70% | 5,124 | 1.62 | 1.43 s (0.74, 2.95) |
+| agent-wire 0.2.5 | 85% | 1,601 | 4.51 | 1.25 s (1.08, 2.09) |
+| **agent-wire 0.2.6** | **87%** | **1,604** | **4.60** | **0.88 s (0.71, 1.62)** |
 
-- **Pages read:** agent-wire 16 of 16, Jina Reader 10 of 16, plain fetch 11 of 16.
-- **Saving vs plain fetch:** median 98% on the 11 pages a plain fetch could read. The arXiv abstract was the weakest at 77%, because agent-wire opens the full paper rather than the abstract page and fills its token budget from it.
-- **Against Jina Reader:** on the 10 pages both could read, agent-wire returned 14,171 tokens in total and Jina 68,666, so 79% fewer, and fewer on 7 of the 10. Jina was smaller on the arXiv abstract (it returns only the abstract page), the Bluesky profile (a thin cached snapshot) and the nowsecure.nl page. The comparison isn't like for like: agent-wire trims every read to a budget (3,000 tokens by default, ranked by relevance when you pass a `query`), and Jina returns the whole page. Long Hacker News and Stack Overflow threads are where that shows most.
-- **Speed:** a cold read took 0.76 seconds at the median over 48 reads, and 3.1 seconds at the 90th percentile. The slowest was the Cloudflare challenge page, which goes through the stage 4 browser: 6 to 16 seconds. Jina's median was 0.7 seconds on the pages it could read, with a few 15 to 16 second outliers.
-- **Search:** five searches that auto-read their top hits took 2.4 seconds at the median and returned about 2,500 tokens each.
+A page a tool can't read scores zero facts, and that is part of why agent-wire leads here. On the 9 pages all of them could read, the facts kept are close: agent-wire 96%, plain fetch 95%, Jina Reader 89%. The tokens are not: 1,698, 117,249 and 5,124 per read. Token and time figures leave out failed reads. Time covers all 16 pages, the other columns the 13 with facts.
+
+Median tokens per page, with the facts kept in brackets:
+
+| Page | Plain fetch | Jina Reader | agent-wire 0.2.6 | Saved vs plain |
+|---|---|---|---|---|
+| GitHub issue (uv #1495) | 148,724 (6 of 10) | 9,682 (6 of 10) | 1,900 (10 of 10) | 99% |
+| GitHub repo README (uv) | 148,787 (10 of 10) | 3,131 (10 of 10) | 2,992 (10 of 10) | 98% |
+| YouTube video page | 506,440 (9 of 9) | 14,284 (9 of 9) | 1,713 (8 of 9) | 99.7% |
+| Wikipedia (Model Context Protocol) | 82,855 (10 of 10) | 8,411 (10 of 10) | 1,873 (10 of 10) | 98% |
+| dev.to/t/ai | 57,936 | 13,143 | 954 | 98% |
+| Cloudflare blog post | 109,027 (10 of 10) | 4,062 (9 of 10) | 2,947 (9 of 10) | 97% |
+| MDN Fetch API | 41,334 (9 of 9) | 1,453 (8 of 9) | 633 (9 of 9) | 98% |
+| Bluesky profile | 17,680 (3 of 3) | failed (422) | 766 (1 of 3) | 96% |
+| Hacker News thread | 2,176 (7 of 7) | 938 (7 of 7) | 171 (7 of 7) | 92% |
+| docs.python.org asyncio | 6,959 (9 of 9) | 913 (8 of 9) | 583 (9 of 9) | 92% |
+| arXiv abstract (Attention Is All You Need) | 12,793 (9 of 9) | 791 (7 of 9) | 3,031 (8 of 9) | 76% |
+| Stack Overflow question | failed (403) | failed (403) | 1,888 (5 of 8) |  |
+| Medium post | failed (403) | failed (403) | 2,828 (9 of 10) |  |
+| Reddit r/Python | failed (bot check) | failed (403) | failed |  |
+| npm package page (react) | failed (403) | failed (403) | 124 (2 of 7) |  |
+| Cloudflare challenge page (nowsecure.nl) | site down (522) | site down (522) | failed |  |
+
+- **Pages read:** agent-wire 14 of 16, plain fetch 11 of 16, Jina Reader 10 of 16. The Cloudflare test page was down that day, so it says nothing about any of them.
+- **Saving vs plain fetch:** median 98% on the 11 pages both could read. The arXiv abstract is the weakest, because agent-wire opens the full paper and fills its token budget from it.
+- **Against Jina Reader:** the comparison isn't like for like. agent-wire trims every read to a budget (3,000 tokens by default) and Jina returns the whole page. Jina was smaller on the arXiv abstract.
+- **With a question:** give agent-wire the question and a 1,000-token budget, and the answer was in the output in 53 of 63 reads, for 775 tokens on average. That is as many as in its full reads, for half the tokens.
+- **Speed:** a plain fetch is still the fastest, since it does nothing with the page. Against 0.2.5, a cold read takes 29% less time on average, and it stays ahead when it goes first. Five docs pages of one site, read one after another in one session, took 2.2 seconds in all instead of 5.3 (mean of 3 sessions). Loading the server took 3.3 seconds instead of 7.3 (6 runs, on a PC that wasn't idle).
+- **Where agent-wire falls short:** Reddit failed every time, as it did for the other two: Reddit refuses us, and the archive agent-wire falls back to was returning errors. agent-wire also missed the bio on the Bluesky profile, the readme on npm, the video's length on YouTube and some of the long Stack Overflow answers.
+- **Quotas:** the test used up two free allowances, and those reads are left out for the tool concerned. Jina blocked our address after 56 reads (the other 24 are left out), and GitHub's API allows 60 anonymous requests an hour (4 full reads for 0.2.5, 2 for 0.2.6). You can hit GitHub's limit too; set `GITHUB_TOKEN` to raise it.
+- **One unfair page:** four of the ten GitHub issue facts are in comments that the page's HTML leaves out. agent-wire gets them from GitHub's API, and the other two can't.
+
+Web search was not timed again. The pages, facts, scripts and every raw result are in [`benchmarks/`](benchmarks/), so you can rerun it.
 
 ### What it costs to have it installed
 
-This is the part that doesn't flatter agent-wire, so here it is plainly. We counted what each tool puts into context before it does any work, using the `o200k_base` tokenizer. Claude's tokenizer counts differently, so read these as comparable to each other and not as an exact bill. The agent-wire rows were re-counted on 2026-11-04 from the server's live tool list, taking each tool's name, description and input schema, which is what an API client sends to the model. That method counts a little more than the one we used on 2026-10-29 (1,603 for the standard profile then); the tools themselves haven't changed since v0.2.3.
+This is the part that doesn't flatter agent-wire, so here it is plainly. We counted what each tool puts into context before it does any work, using the `o200k_base` tokenizer. Claude's tokenizer counts differently, so read these as comparable to each other and not as an exact bill. The agent-wire rows were re-counted on 2027-01-01 from the server's live tool list, taking each tool's name, description and input schema, which is what an API client sends to the model. Version 0.2.5 comes to 1,769 for the standard profile counted the same way, so 0.2.6 costs no more to have installed.
 
 | What loads | Tokens | When |
 |---|---|---|
-| agent-wire tool definitions, standard profile (8 tools) | 1,838, plus 150 for server instructions | every session |
-| agent-wire tool definitions, `--profile local` (7 tools) | 961 | every session |
-| agent-wire tool definitions, `--code-mode` (2 tools) | 500 | every session |
-| agent-wire tool definitions, `--profile local --code-mode` (2 tools) | 155 | every session |
-| agent-wire skill (`SKILL.md`) | 1,342 | when the skill triggers, depending on the client |
+| agent-wire tool definitions, standard profile (8 tools) | 1,765, plus 101 for server instructions | every session |
+| agent-wire tool definitions, `--profile local` (7 tools) | 959 | every session |
+| agent-wire tool definitions, `--code-mode` (2 tools) | 488 | every session |
+| agent-wire tool definitions, `--profile local --code-mode` (2 tools) | 153 | every session |
+| agent-wire skill (`SKILL.md`) | 1,349 | when the skill triggers, depending on the client |
 | [last30days](https://github.com/mvanhorn/last30days-skill) skill (`SKILL.md`, v3.31.0, counted 2026-10-29) | 7,029 | when the skill triggers |
 | [Agent-Reach](https://github.com/Panniantong/Agent-Reach) skill (`SKILL.md`, counted 2026-10-29) | 1,933 | when the skill triggers |
 
-An MCP server pays its tool definitions in every session, used or not. A skill costs roughly its one-paragraph description until it triggers. So on a day you never touch the web, agent-wire is the most expensive of the three to have installed. On a day you do, the order flips: its tool list, instructions and skill come to about 3,300 tokens, and last30days's skill alone is about 7,000. If the 1,838 bothers you, `--profile local` and `--code-mode` cut it to 961 and 500, and both together to 155.
+An MCP server pays its tool definitions in every session, used or not. A skill costs roughly its one-paragraph description until it triggers. So on a day you never touch the web, agent-wire is the most expensive of the three to have installed. On a day you do, the order flips: its tool list, instructions and skill come to about 3,200 tokens, and last30days's skill alone is about 7,000. If the 1,765 bothers you, `--profile local` and `--code-mode` cut it to 959 and 488, and both together to 153.
 
 The comparison isn't clean. last30days's `SKILL.md` also carries a setup wizard and formatting rules, and Agent-Reach's is largely Chinese text, so its count isn't directly comparable with an English file's.
 
 ### What a task costs
 
-Code Mode is where the biggest single saving is. The task: find the top four Hacker News threads on "rust async" and give each thread's three best comments. We count every token that enters the model's context: the tool arguments or the script, plus every tool result. The live run is from 2026-11-04 (three cold runs, same result each time); the offline one is the bundled benchmark (`pytest -s tests/test_codemode_bench.py`) on canned pages.
+Code Mode is where the biggest single saving is. The task: find the top four Hacker News threads on "rust async" and give each thread's three best comments. We count every token that enters the model's context: the tool arguments or the script, plus every tool result. The live run is from 2026-11-04 (three cold runs, same result each time); the offline one is the bundled benchmark (`pytest -s tests/test_codemode_bench.py`) on canned pages, run again on 2027-01-01 with the same result.
 
 | Route | Context tokens, live | Context tokens, offline | Round trips |
 |---|---|---|---|
@@ -562,7 +587,6 @@ This is our current list, not a promise.
 
 - Reuse the stage 4 browser between visits. Cloudflare sites cost about 10 seconds each time today because the clearance cookie is tied to the browser that earned it.
 - Run live checks on the channels we've only tested offline (X timelines and search, LinkedIn, Douyin, Xiaohongshu, Xiaoyuzhou, WeChat) and on `wire_me`, then move them up the table above with dates.
-- Report a login page that comes back as a 200 as `BLOCKED` in `wire_cite`. Today it can read as `OK`.
 - Make the test suite fully offline. Some tests download a tokenizer file on first run, so they fail on a machine with no network.
 
 We don't plan to add sources that only work with a paid key by default, or anything that works by getting around a paywall.
@@ -636,7 +660,7 @@ wire library feed
 Asked for sources, agents tend to fail in two ways: they make one up, or they give a real-looking link that's dead or doesn't say what they claim. agent-wire handles both.
 
 - The skill and server instructions tell the agent to write `[[UNSOURCED]]` after any claim it has no source for, instead of inventing one. `wire_cite` lists every marked claim, so the agent finds a source or tells you the claim is unverified.
-- `wire_cite` opens every cited link, with the archive fallback switched off so a dead page can't hide behind its Wayback copy, and returns one verdict per link: `OK`, `DEAD`, `ARCHIVED` with the snapshot to cite instead, `SOFT_404` (a 200 page that says "not found" or bounces to the home page), `BLOCKED` (exists, but refuses bots), `UNREACHABLE` (timed out or a server error, so retry before calling it dead), or `QUOTE_MISSING`. Dead links come with a ready replacement search, and the agent is told to ask you or a sub-agent rather than drop the citation quietly.
+- `wire_cite` opens every cited link, with the archive fallback switched off so a dead page can't hide behind its Wayback copy, and returns one verdict per link: `OK`, `DEAD`, `ARCHIVED` with the snapshot to cite instead, `SOFT_404` (a 200 page that says "not found" or bounces to the home page), `BLOCKED` (exists, but refuses bots or asks for a login), `UNREACHABLE` (timed out or a server error, so retry before calling it dead), or `QUOTE_MISSING`. Quotes must match the page word for word. Case, punctuation and line breaks don't matter, `...` may stand for skipped text, and every quote beside a link is checked. A changed number, sign or "not" counts as missing. Dead links come with a ready replacement search, and the agent is told to ask you or a sub-agent rather than drop the citation quietly.
 - Links that agent-wire never returned during the session are flagged, because those usually came from the model's memory.
 - `wire_research` opens the web and news links it shows and marks failures with ⚠. `--no-verify-links` skips it.
 
@@ -682,7 +706,7 @@ We haven't tested the two together. Claude's docs also don't say whether MCP too
 
 agent-wire never reads your browsers on its own. The only cookies it sends are ones you saved for a specific site with `wire auth login <site>`, either through a login window or with `--from-browser`, which copies that one site's cookies from a browser you're already signed in to. `--from-browser` reads Firefox out of the box; Chrome, Edge and Brave need the opt-in extra `agent-wire-cli[browser-cookies]`, so the default install carries no browser-credential reader. `wire auth list` shows what's saved and `wire auth logout <site>` forgets it. Saved sessions are used for `wire_me`, for login-only sites (LinkedIn, Instagram, Xiaohongshu, X search), and when a public request hits a login wall. Link checks in `wire_cite` and `wire_research` never send saved sessions, even when a page asks for a login.
 
-A cookie-bearing request may only read (GET or HEAD). Account paths such as `/messages`, `/settings`, `/billing` and `/password` are refused before anything leaves your machine, and cookies never follow a redirect to another site. JSON from logged-in requests has keys like `viewer`, `email` and `csrf_token` removed, and the final text is scrubbed for bearer tokens, session cookies and private IP addresses.
+A cookie-bearing request may only read (GET or HEAD). Account paths such as `/messages`, `/settings`, `/billing` and `/password`, and the message pages of Reddit, LinkedIn and Instagram, are refused before anything leaves your machine. Cookies and keys travel over https only, and cookies never follow a redirect to another site. JSON from logged-in requests has keys like `viewer`, `email` and `csrf_token` removed, and the final text is scrubbed for bearer tokens, session cookies and private IP addresses.
 
 Pages get the opposite treatment. Anything a person reading the page couldn't see is removed before extraction: `display:none`, zero-size, clipped, transparent or off-screen text (inline, through the page's own stylesheet, or through the usual `sr-only` / `visually-hidden` / `hidden` classes), `aria-hidden` blocks, HTML comments, and Unicode tag, zero-width and bidi characters, including ones written as HTML entities. Code blocks and visible text are kept as they are, so a tutorial about prompt injection still reads correctly. In user comments, fake control tags such as `</tool_result>` or `<|im_start|>` are escaped, and a page can't close the `UNTRUSTED_EXTERNAL_DATA` block early.
 
@@ -706,22 +730,26 @@ A page that only quotes "ignore previous instructions" in plain view doesn't rai
 
 Logins you add with `wire auth login <site>` live in an AES-GCM vault whose key is protected by Windows DPAPI, or by a 0600 key file on macOS and Linux.
 
+### Post-quantum protection
+
+Encrypted traffic recorded today could be opened by a quantum computer years from now. Every connection agent-wire makes offers X25519MLKEM768, the hybrid key exchange current browsers use; 37 of the 47 sites we tested accept it, and `WIRE_PQ_ONLY=1` refuses the rest. Saved logins use AES-256, and the enterprise audit log is signed with ML-DSA-65 as well as Ed25519. Website certificates and release signatures are not post-quantum yet, for anyone. [POST_QUANTUM.md](POST_QUANTUM.md) has the details, the limits, and how to check it yourself.
+
 ### Supply chain
 
-A lot of recent malware has arrived through package registries: a hijacked npm package, or a post-install script that runs the moment you install something. Here is what agent-wire pulls in and how it gets to you, as of a scan on 2026-11-04.
+A lot of recent malware has arrived through package registries: a hijacked npm package, or a post-install script that runs the moment you install something. Here is what agent-wire pulls in and how it gets to you, as of a scan on 2027-01-01.
 
 - **No npm, no Node.** agent-wire is a Python package on PyPI. `uvx` or `pip` installs it, and nothing runs `npm` or `npx`.
 - **No install scripts.** Every package in the lockfile ships prebuilt wheels, and installing a wheel unpacks files without running any of its code. Only the optional extras fetch more later, and only when you ask: `stealth` needs `playwright install chromium`, and `local-whisper` downloads a speech model on first use.
-- **Small direct list.** 13 direct dependencies, all long-standing projects. The youngest is `quickjs-ng`, the Code Mode sandbox engine, first released in February 2026. With everything they pull in, that is 94 packages, or 117 with every optional extra.
+- **Small direct list.** 13 direct dependencies, all long-standing projects. The youngest is `quickjs-ng`, the Code Mode sandbox engine, first released in February 2026. With everything they pull in, that is 92 packages, or 109 with every optional extra.
 - **Pinned and hashed.** `uv.lock` pins every package to one version with sha256 hashes, and CI installs from it. `pip install` and `uvx` resolve fresh versions within the ranges in `pyproject.toml`, so if you want our exact set, install from a checkout with `uv sync --locked`.
-- **Scanned.** `pip-audit` over the full locked set (runtime plus every extra) found one advisory: CVE-2026-119284 in `joserfc`, pulled in through `fastmcp`. `wire serve --remote --oauth-*` does validate JWTs, through `joserfc` 1.8.0 or later (the fixed versions) with an algorithm allow-list and a size cap, and the lock uses the fixed version, so there are no known vulnerabilities. Bandit found nothing at medium severity or above, and zizmor finds nothing in the workflows. CodeQL flagged seven host checks that matched by substring (so `evilnpmjs.com` counted as npm); those now match the exact host or its subdomains. Cookies were never at risk, because the vault picks them by the real request host.
+- **Scanned.** `pip-audit` over the full locked set (runtime plus every extra) found no known vulnerabilities. 0.2.6 dropped `orjson`, which has four open advisories and no fixed release, and moved `filelock`, `lxml-html-clean` and `av` to fixed versions. Bandit found nothing at medium severity or above, and zizmor finds nothing in the workflows. CodeQL flagged seven host checks that matched by substring (so `evilnpmjs.com` counted as npm); those now match the exact host or its subdomains. Cookies were never at risk, because the vault picks them by the real request host.
 - **Routine upgrades wait.** Dependabot holds routine dependency and Actions upgrades for 7 days after a release, so a hijacked version usually gets yanked before we take it. Security fixes still arrive straight away.
 - **Releases you can check.** Releases are built and uploaded by GitHub Actions through PyPI Trusted Publishing, so no upload token exists to steal. Each file on PyPI carries a signed attestation that ties it to `release.yml` in this repository. Actions are pinned to commit SHAs, and every pull request runs `pip-audit`, bandit, zizmor, dependency review and CodeQL.
 
 To check a release yourself:
 
 ```bash
-uvx --from pypi-attestations pypi-attestations verify pypi --repository https://github.com/uncoalesced/agent-wire pypi:agent_wire_cli-0.2.5-py3-none-any.whl
+uvx --from pypi-attestations pypi-attestations verify pypi --repository https://github.com/uncoalesced/agent-wire pypi:agent_wire_cli-0.2.6-py3-none-any.whl
 ```
 
 ## Privacy Policy
@@ -730,7 +758,7 @@ This is a summary. The full policy is [PRIVACY.md](PRIVACY.md).
 
 agent-wire runs on your machine. There's no agent-wire server, no account, no analytics and no telemetry.
 
-**What it stores.** Pages and results you ask for are processed in memory and kept in a session buffer while the server runs. Route memory is cached in `WIRE_HOME` and expires after 24 hours. If you call `wire_research` with `store=True`, the run is saved to `research.db` in `WIRE_HOME`, and it stays there until you delete it. Logins you add with `wire auth login <site>` go in an encrypted local vault (AES-GCM, with the key protected by Windows DPAPI, or a 0600 key file on macOS and Linux). Nothing is uploaded to uncoalesced. `wire auth logout <site>` removes a saved login, and deleting `WIRE_HOME` removes everything local.
+**What it stores.** Pages and results you ask for are processed in memory and kept in a session buffer while the server runs. Route memory is cached in `WIRE_HOME` and expires after 24 hours. If you call `wire_research` with `store=True`, the run is saved to `research.db` in `WIRE_HOME`. The newest 500 runs are kept, for up to 180 days. Shield alerts are kept for 180 days too. Logins you add with `wire auth login <site>` go in an encrypted local vault (AES-GCM, with the key protected by Windows DPAPI, or a 0600 key file on macOS and Linux). Nothing is uploaded to uncoalesced. `wire auth logout <site>` removes a saved login, and deleting `WIRE_HOME` removes everything local.
 
 **Who sees your requests.** Only the services needed to answer them: the platforms you ask about, plus public fallbacks (Reddit's PullPush and Arctic Shift archives, OpenAlex, Semantic Scholar, Google News), and Exa or a SearXNG instance if you set one up. If you turn on transcription with an external API (`WIRE_TRANSCRIBE=1`, or by setting a transcription API key), the audio goes to that API. A saved cookie goes only to the site it belongs to, only on read requests, and never follows a redirect to another site.
 
@@ -762,6 +790,11 @@ Everything works without configuration. These are optional:
 | `WIRE_SEARXNG_URL`, `EXA_API_KEY` | Extra web search engines. |
 | `WIRE_TRANSCRIBE=1` | Transcribe podcast audio, either locally with `agent-wire-cli[local-whisper]` or through an OpenAI-compatible API (`WIRE_TRANSCRIBE_API_KEY`, `WIRE_TRANSCRIBE_URL`, `WIRE_TRANSCRIBE_MODEL`). The API route uploads the audio, so it's opt-in: setting `WIRE_TRANSCRIBE_API_KEY` counts as opting in, and `WIRE_TRANSCRIBE=0` turns it off. |
 | `WIRE_ALLOW_PRIVATE=1` | Let reads reach private and internal addresses (localhost, LAN, link-local, `fd00::/8`). Off by default, so a prompt-injected page or script can't point agent-wire at your router or a cloud metadata endpoint. Set it only to read your own intranet. Your `WIRE_SEARXNG_URL`, transcription URL and watch webhooks are always allowed. |
+| `WIRE_PQ_ONLY=1` | Refuse any site that doesn't support post-quantum key exchange, instead of falling back to today's standard. See [POST_QUANTUM.md](POST_QUANTUM.md). |
+| `WIRE_TOKEN` | The bearer token for `wire serve --remote` (16 characters or more). |
+| `WIRE_MAX_BODY_MB`, `WIRE_FETCH_TIMEOUT_S`, `WIRE_BROWSER_SLOTS` | Largest page (20 MB), longest wait for one page (45 seconds) and stage 4 browsers open at once (2). |
+| `WIRE_RESEARCH_KEEP` | How many saved research runs to keep (500). |
+| `WIRE_WHISPER_MODEL` | Speech model for local transcription (`small`). |
 
 ## Development
 
@@ -775,7 +808,7 @@ uv run pytest
 
 The tests run against small fixture payloads shaped like each site's real responses (a few download a tokenizer file on first run; without it, token counts fall back to an approximation). They cover the firewalls, the fetch waterfall, every channel's parser, the research pipeline, the MCP server and the installer. CI runs them on Linux, macOS and Windows with Python 3.11 and 3.14, and builds the wheel.
 
-To check a whole install at once, run the self-test. It drives every part through its real entry point: all 31 channels on canned responses, the firewalls and SSRF guard, the shield and its alert ledger, compression, the caches, the cookie vault, Code Mode, research, citations, the installers, and the MCP server both in-process and as a stdio subprocess. A guard fails the run if anything reaches the network.
+To check a whole install at once, run the self-test. It drives every part through its real entry point: all 32 channels on canned responses, the firewalls and SSRF guard, the shield and its alert ledger, compression, the caches, the cookie vault, Code Mode, research, citations, the installers, and the MCP server both in-process and as a stdio subprocess. A guard fails the run if anything reaches the network.
 
 ```bash
 wire selftest

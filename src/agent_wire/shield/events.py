@@ -12,7 +12,7 @@ import secrets
 import time
 from collections import Counter
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit, urlunsplit
 
 T0, T1, T2 = 0, 1, 2  # info (counted only), alert, high
@@ -39,11 +39,10 @@ def sanitize(text: str, limit: int = SNIPPET_CHARS) -> str:
     """Attacker text made safe to show in a terminal, a toast or a log line."""
     from agent_wire.firewall.outbound_privacy import scrub  # local: firewall imports this module
 
-    text = _UNSAFE.sub(" ", _ANSI.sub("", text or ""))
-    text = " ".join(text.split())
-    if len(text) > limit:
-        text = text[: limit - 1] + "…"
-    return scrub(text)
+    text = (text or "")[: limit * 8]  # bounded before any pattern runs
+    text = " ".join(_UNSAFE.sub(" ", _ANSI.sub("", text)).split())
+    text = scrub(text)  # before the cut: half a secret is no longer recognised as one
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def scrub_url(url: str) -> str:
@@ -55,8 +54,8 @@ def scrub_url(url: str) -> str:
         host = p.hostname or ""
         if p.port:
             host = f"{host}:{p.port}"
-    except ValueError:
-        return sanitize(url, 200)
+    except ValueError:  # no parser to trust: drop everything that could hold a secret
+        return sanitize(re.sub(r"//[^/]*@", "//", re.split(r"[?#]", url, maxsplit=1)[0]), 200)
     keys = [kv.split("=", 1)[0] for kv in p.query.split("&") if kv]
     query = "&".join(f"{k}=…" for k in keys)
     return sanitize(urlunsplit((p.scheme, host, p.path, query, "")), 300)
@@ -85,9 +84,6 @@ class Alert:
     bytes_removed: int = 0
     session_id: str = SESSION_ID
     ts: float = field(default_factory=time.time)
-
-    def as_row(self) -> dict:
-        return asdict(self)
 
 
 class Recorder:

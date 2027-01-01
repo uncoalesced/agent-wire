@@ -5,8 +5,6 @@ import re
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
-import trafilatura
-
 from agent_wire.channels.base import Channel, WireUnsupported, html_to_markdown, on_host, ts
 from agent_wire.compression.anchor_slicer import parse_line_anchor, slice_lines, slice_section
 from agent_wire.firewall.inbound_shield import clean_html
@@ -45,6 +43,8 @@ def _real_date(date: str | None, html: str) -> str | None:
 
 
 def extract_article(html: str) -> tuple[str, dict]:
+    import trafilatura  # on first use: it takes longer to load than the rest of agent-wire
+
     cleaned = clean_html(html)
     body = trafilatura.extract(
         cleaned,
@@ -56,7 +56,9 @@ def extract_article(html: str) -> tuple[str, dict]:
         include_images=False,
         favor_recall=True,
     )
-    meta = trafilatura.extract_metadata(cleaned)
+    # Only dates the page marks up. Guessing one from the text tries 200 languages: seconds, for a
+    # date that is usually today's.
+    meta = trafilatura.extract_metadata(cleaned, extensive=False)
     info = {
         "title": getattr(meta, "title", None),
         "author": getattr(meta, "author", None),
@@ -74,7 +76,7 @@ class WebChannel(Channel):
         f = await self.fetch(url)
         ctype = f.content_type
         if is_feed(ctype, f.content):
-            return self.ctx.channel("rss").document(f, url)
+            return await asyncio.to_thread(self.ctx.channel("rss").document, f, url)
         anchor = section or urlsplit(url).fragment or None
         if ctype.startswith(_TEXT_TYPES) or (not ctype and not f.content.lstrip().startswith(b"<")):
             if b"\0" in f.content[:8192]:  # binary mislabelled as text

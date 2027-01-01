@@ -1,6 +1,6 @@
 import asyncio
+import json
 
-import orjson
 import pytest
 
 from agent_wire.cache.sqlite_ledger import Ledger
@@ -28,9 +28,13 @@ class FakePool:
         self.calls = []
 
     async def get(self, url, *, headers=None, cookies=None, impersonate="chrome", params=None,
-                  timeout=None, method="GET", json_body=None, allow_private=False):  # fmt: skip
-        self.calls.append({"url": url, "cookies": cookies, "imp": impersonate, "headers": headers})
-        return self.handler(url, cookies=cookies, impersonate=impersonate, params=params)
+                  timeout=None, method="GET", json_body=None, allow_private=False,
+                  clearance=None):  # fmt: skip
+        self.calls.append({"url": url, "cookies": cookies, "imp": impersonate, "headers": headers,
+                           "clearance": clearance})  # fmt: skip
+        return self.handler(
+            url, cookies=cookies, clearance=clearance, impersonate=impersonate, params=params
+        )
 
 
 class FakeVault:
@@ -122,7 +126,7 @@ def test_wayback_fallback_on_404():
 
     def handler(url, **k):
         if "archive.org/wayback/available" in url:
-            return page(body=orjson.dumps(snap), ctype="application/json", url=url)
+            return page(body=json.dumps(snap).encode(), ctype="application/json", url=url)
         if url.startswith("https://web.archive.org/web/20240101000000id_/"):
             return page(url=url)
         return page(404, b"not found")
@@ -194,10 +198,10 @@ def test_browser_clearance_is_reused_at_stage2(tmp_path):
     browser = FakeBrowser((page(), "cf-token", "Mozilla/5.0 Test"))
     state = {"cleared": False}
 
-    def handler(url, cookies, **k):
+    def handler(url, cookies, clearance, **k):
         if "archive.org" in url:
             return page(body=b'{"archived_snapshots": {}}', ctype="application/json", url=url)
-        if state["cleared"] and cookies and cookies.get("cf_clearance") == "cf-token":
+        if state["cleared"] and clearance == "cf-token":
             return page()
         return page(403, CF)
 
@@ -212,6 +216,15 @@ def test_browser_clearance_is_reused_at_stage2(tmp_path):
     f = run(wf.fetch(URL))
     assert f.stage == 2 and f.auth == "none"  # clearance cookie is not a user session
     assert pool.calls[0]["headers"]["User-Agent"] == "Mozilla/5.0 Test"
+    assert pool.calls[0]["cookies"] is None
+    run(wf.fetch(URL))  # the reuse must not wipe the clearance for the read after it
+    assert ledger.get_route("example.com")["cf_clearance"] == "cf-token"
+
+    pool.calls.clear()
+    with pytest.raises(WireFetchError):
+        run(wf.fetch(URL, anonymous=True, browser=False))
+    assert ledger.get_route("example.com")
+    assert not any(c["clearance"] for c in pool.calls)
 
 
 def test_private_paths_raise_before_any_network():
@@ -260,3 +273,10 @@ def test_anonymous_fetch_never_reads_vault_even_after_login_wall():
         run(Waterfall(pool, vault=vault).fetch(URL, anonymous=True, browser=False, archive=False))
     assert vault.asked == []
     assert pool.calls and all(c["cookies"] is None for c in pool.calls)
+
+
+def test_anonymous_fetch_on_a_login_channel_sends_no_session():
+    vault, pool = FakeVault({"li_at": "abc"}), FakePool(lambda u, **k: page())
+    url = "https://www.linkedin.com/in/x"
+    f = run(Waterfall(pool, vault=vault).fetch(url, channel="linkedin", anonymous=True))
+    assert vault.asked == [] and pool.calls[0]["cookies"] is None and f.auth == "none"

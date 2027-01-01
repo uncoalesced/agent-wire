@@ -120,11 +120,12 @@ def cluster(items: list[Item]) -> list[Cluster]:
             else:
                 by_key[key] = idx
     words = [_title_words(i.hit.title) for i in items]
+    numbers = [_numbers(w) for w in words]
     for a in range(len(items)):
         if len(words[a]) < 4:
             continue  # short titles ("@user", "ZED and python") collide by accident
         for b in range(a):
-            if (len(words[b]) >= 4 and _numbers(words[a]) == _numbers(words[b])
+            if (len(words[b]) >= 4 and numbers[a] == numbers[b]
                     and _jaccard(words[a], words[b]) >= TITLE_JACCARD):  # fmt: skip
                 union(a, b)
 

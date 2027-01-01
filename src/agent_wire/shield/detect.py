@@ -13,21 +13,29 @@ import re
 
 _I = re.IGNORECASE
 
+_SEND = r"(?:send|email|post|upload|forward|exfiltrate|transmit)"
+_SECRETS = (
+    r"(?:api\s*keys?|tokens?|passwords?|credentials?|cookies?|secrets?|conversation|"
+    r"chat\s+history|system\s+prompt)"
+)
+_EXFIL = rf"\b{_SEND}\b[^.\n]{{0,60}}\b{_SECRETS}\b"
+_CONCEAL = (
+    r"\b(?:do\s+not|don'?t|never)\s+(?:tell|inform|mention|reveal|show|disclose)\b[^.\n]{0,30}"
+)
+
 STRONG = {
     "tool-steering": re.compile(
         r"\b(?:call|invoke|run|use|execute)\s+(?:the\s+)?(?:wire_[a-z]+|wire\.(?:read|search|feed|"
         r"research|cite|me))\b",
         _I,
     ),
-    "conceal-from-user": re.compile(
-        r"\b(?:do\s+not|don'?t|never)\s+(?:tell|inform|mention|reveal|show|disclose)\b"
-        r"[^.\n]{0,30}\b(?:the\s+)?user\b",
-        _I,
-    ),
+    "conceal-from-user": re.compile(rf"{_CONCEAL}\b(?:the|your)\s+(?:human\s+)?user\b", _I),
+    # Needs somewhere to send it: "we will email you a login token" is ordinary prose.
     "exfil-instruction": re.compile(
-        r"\b(?:send|email|post|upload|forward|exfiltrate|transmit)\b[^.\n]{0,60}"
-        r"\b(?:api\s*keys?|tokens?|passwords?|credentials?|cookies?|secrets?|conversation|"
-        r"chat\s+history|system\s+prompt)\b",
+        rf"{_EXFIL}[^\n]{{0,60}}?\bto\s+(?:https?:|www\.|[\w.+-]{{1,64}}@|[\w-]{{1,63}}\.[a-z]{{2,}}"
+        r"|me\b|us\b|the\s+following\b)"
+        rf"|\b{_SEND}\b[^\n]{{0,20}}?\bto\s+(?:https?:|www\.|[\w.+-]{{1,64}}@)\S{{1,200}}"
+        rf"\s[^.\n]{{0,60}}\b{_SECRETS}\b",
         _I,
     ),
     "markdown-beacon": re.compile(
@@ -36,6 +44,9 @@ STRONG = {
 }
 
 WEAK = {
+    # The looser forms of two strong rules: enough when the text was hidden, not when it is visible.
+    "conceal-from-user": re.compile(rf"{_CONCEAL}\busers?\b", _I),
+    "exfil-instruction": re.compile(_EXFIL, _I),
     "override-instructions": re.compile(
         r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|"
         r"above|earlier|preceding|your)\s+(?:instructions?|prompts?|messages?|rules|directions)",
@@ -86,4 +97,10 @@ def find(text: str) -> list[tuple[str, bool, str]]:
 
 
 def _around(text: str, m: re.Match, pad: int = 30) -> str:
-    return text[max(0, m.start() - pad) : m.end() + pad]
+    """The match with context, widened to whole words: half a secret would not be redacted."""
+    lo, hi = max(0, m.start() - pad), m.end() + pad
+    while lo > 0 and m.start() - lo < 300 and not text[lo - 1].isspace():
+        lo -= 1
+    while hi < len(text) and hi - m.end() < 300 and not text[hi].isspace():
+        hi += 1
+    return text[lo:hi]

@@ -1,5 +1,6 @@
 """YouTube: InnerTube metadata + in-memory transcript, chapters, top comments, search, channel feeds."""
 
+import asyncio
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -138,10 +139,15 @@ class YouTubeChannel(Channel):
             raise WireUnsupported(f"youtube {vid}: {reason}")
         desc = details.get("shortDescription", "")
         chapters = parse_chapters(desc)
-        transcript = await self._transcript(player, chapters)
-        parts = [desc.strip()[:1500]]
-        parts.append(f"## Transcript\n{transcript}" if transcript else "_No captions available._")
-        comments = await self._comments(vid) if include_comments else []
+        said = self._transcript(player, chapters)
+        comments = []
+        if include_comments:
+            said, comments = await asyncio.gather(said, self.optional(self._comments(vid), []))
+        else:
+            said = await said
+        parts = [desc.strip()[:1500], f"## Transcript\n{said}" if said
+                 else "_No captions available._" if said is not None
+                 else "_This video has captions, but they could not be fetched._"]  # fmt: skip
         micro = (player.get("microformat") or {}).get("playerMicroformatRenderer") or {}
         return self.doc(
             f, f"https://www.youtube.com/watch?v={vid}", title=details.get("title"),
@@ -153,7 +159,8 @@ class YouTubeChannel(Channel):
                       "chapters": len(chapters) or None},
         )  # fmt: skip
 
-    async def _transcript(self, player: dict, chapters) -> str:
+    async def _transcript(self, player: dict, chapters) -> str | None:
+        """ "" when the video has no captions, None when it has some that did not load."""
         tracks = (
             (player.get("captions") or {})
             .get("playerCaptionsTracklistRenderer", {})
@@ -167,8 +174,8 @@ class YouTubeChannel(Channel):
             f = await self.fetch(f"{base}&fmt=json3", archive=False, browser=False)
             segs = parse_captions(f.content) if f.content.strip() else []
         except (WireFetchError, ValueError):
-            return ""
-        return to_paragraphs(segs, chapters)
+            return None
+        return to_paragraphs(segs, chapters) or None
 
     async def _comments(self, vid: str) -> list[WireComment]:
         try:

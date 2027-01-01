@@ -6,7 +6,7 @@ from urllib.parse import quote, urlsplit
 from curl_cffi.requests.exceptions import RequestException
 from selectolax.lexbor import LexborHTMLParser
 
-from agent_wire.channels.base import Channel, WireUnsupported, html_to_markdown, on_host
+from agent_wire.channels.base import Channel, html_to_markdown, on_host
 from agent_wire.engine.waterfall import WireFetchError
 from agent_wire.models import WireSearchHit
 
@@ -86,7 +86,7 @@ class HubsChannel(Channel):
             try:
                 rf = await self.fetch(f"https://crates.io/api/v1/crates/{name}/{ver}/readme",
                                       archive=False, browser=False)  # fmt: skip
-                readme = html_to_markdown(rf.text)
+                readme = await asyncio.to_thread(html_to_markdown, rf.text)
             except WireFetchError:
                 readme = ""
         meta = {"version": ver, "downloads": c.get("downloads"), "recent_downloads": c.get("recent_downloads"),
@@ -146,16 +146,19 @@ class HubsChannel(Channel):
                                   snippet=f"{m.get('downloads', 0)} downloads · {m.get('pipeline_tag') or ''}",
                                   source="huggingface") for m in d]  # fmt: skip
 
+        failed = []
+
         async def safe(fn):
             try:
                 return (await fn())[:limit]
-            except SEARCH_ERRORS:
+            except SEARCH_ERRORS as e:
+                failed.append(f"{fn.__name__}: {type(e).__name__}")
                 return []
 
         lists = await asyncio.gather(*(safe(fn) for fn in (pypi, npm, crates, hf)))
         hits = [h for group in lists for h in group]
-        if not hits:
-            raise WireUnsupported("no package/model hub returned results")
+        if not hits and failed:  # not the same as a name nobody has used
+            raise WireFetchError(f"no results, and some hubs did not answer ({', '.join(failed)})")
         return hits
 
 

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from agent_wire.models import WireSearchHit
-from agent_wire.research.planner import terms
+from agent_wire.research.planner import has_term, terms
 
 # How much one unit of each public signal is worth, roughly "one upvote".
 WEIGHTS = {"score": 1.0, "likes": 1.0, "comments": 2.0, "reposts": 2.0, "reactions": 1.0,
@@ -46,8 +46,10 @@ def relevance(hit: WireSearchHit, topic: str) -> float:
             0.0 if topic.strip() else 1.0
         )  # an empty topic (discover) matches all; filler words none
     title, body = hit.title.lower(), f"{hit.snippet} {hit.author or ''}".lower()
-    got = sum(1.0 if t in title else 0.6 if t in body else 0.0 for t in want) / len(want)
-    if topic.lower().strip() in title:
+    got = sum(1.0 if has_term(t, title) else 0.6 if has_term(t, body) else 0.0 for t in want) / len(
+        want
+    )
+    if has_term(topic.lower().strip(), title):
         got += 0.25
     return min(got, 1.25)
 

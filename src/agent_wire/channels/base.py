@@ -3,6 +3,8 @@
 import html as htmllib
 import json
 import re
+from collections.abc import Awaitable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -11,11 +13,14 @@ from urllib.parse import urlsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
-from agent_wire.engine.http_pool import Fetched, HttpPool
+from agent_wire.engine.http_pool import Fetched, HttpPool, scope
 from agent_wire.engine.waterfall import Waterfall
 from agent_wire.firewall.inbound_shield import clean_html
-from agent_wire.firewall.outbound_privacy import parse_json
+from agent_wire.firewall.outbound_privacy import loads, parse_json
 from agent_wire.models import WireDocument, WireSearchHit
+
+# Extras that failed during the current read; the server tells the reader which.
+missed: ContextVar[list[str] | None] = ContextVar("wire_missed", default=None)
 
 
 class WireUnsupported(Exception):
@@ -31,11 +36,13 @@ class Context:
     _channels: dict = field(default_factory=dict)
 
     def channel(self, name: str) -> "Channel":
-        if name not in self._channels:
+        mine = scope.get()  # a channel remembers first visits, which belong to one caller's cookies
+        cache = self._channels if mine is None else mine.channels
+        if name not in cache:
             from agent_wire.channels import channel_class
 
-            self._channels[name] = channel_class(name)(self)
-        return self._channels[name]
+            cache[name] = channel_class(name)(self)
+        return cache[name]
 
 
 class Channel:
@@ -62,6 +69,17 @@ class Channel:
         raise WireUnsupported(f"{self.name} has no account inspection")
 
     # ---- helpers -----------------------------------------------------------------------------
+    @staticmethod
+    async def optional(extra: Awaitable, default=None, name: str | None = None):
+        """An extra (comments, a transcript, ratios): its failure must not cost the main read.
+        With a `name`, the reader is told that it is missing."""
+        try:
+            return await extra
+        except Exception:  # noqa: BLE001 - whatever broke, the page itself is still good
+            if name and (lost := missed.get()) is not None:
+                lost.append(name)
+            return default
+
     async def fetch(self, url: str, **kw) -> Fetched:
         kw.setdefault("channel", self.name)
         return await self.ctx.waterfall.fetch(url, **kw)
@@ -96,9 +114,10 @@ def ts(value) -> datetime | None:
             v = float(value)
             return datetime.fromtimestamp(v / 1000 if v > 1e11 else v, UTC)
         try:
-            return datetime.fromisoformat(str(value))
+            when = datetime.fromisoformat(str(value))
         except ValueError:
-            return parsedate_to_datetime(str(value))
+            when = parsedate_to_datetime(str(value))
+        return when if when.tzinfo else when.replace(tzinfo=UTC)
     except (TypeError, ValueError, OSError, OverflowError):
         return None
 
@@ -113,7 +132,10 @@ def relative_ts(text: str | None, now: datetime | None = None) -> datetime | Non
     m = _REL.search(text or "")
     if not m:
         return None
-    return (now or datetime.now(UTC)) - timedelta(seconds=int(m[1]) * _REL_S[m[2].lower()])
+    try:
+        return (now or datetime.now(UTC)) - timedelta(seconds=int(m[1]) * _REL_S[m[2].lower()])
+    except (OverflowError, ValueError):  # "3000 years ago"
+        return None
 
 
 # Filler words dropped when a query is turned into tags / subreddit names.
@@ -154,7 +176,10 @@ def compact_count(text: str | int | None) -> int:
     m = re.search(r"([\d.,]+)\s*([KMB万亿])?", str(text), re.IGNORECASE)
     if not m:
         return 0
-    num = float(m[1].replace(",", "")) if m[1].replace(",", "").replace(".", "").isdigit() else 0
+    digits = m[1].replace(",", "")
+    if digits.count(".") > 1:  # 1.234.567: dots are separators
+        digits = digits.replace(".", "")
+    num = float(digits) if digits.replace(".", "").isdecimal() else 0
     mult = {"K": 1e3, "M": 1e6, "B": 1e9, "万": 1e4, "亿": 1e8}.get((m[2] or "").upper(), 1)
     return int(num * mult)
 
@@ -165,6 +190,7 @@ _BLOCK = frozenset(
      "dl", "dd", "dt", "tr", "table", "tbody", "thead"}
 )  # fmt: skip
 _SKIP = frozenset({"img", "svg", "picture", "video", "audio", "iframe", "button", "form", "nav"})
+MAX_QUOTES = 8  # nested blockquotes shown as such
 _WS = re.compile(r"[ \t\r\f\v]+")
 _BLANKS = re.compile(r"\n{3,}")
 
@@ -175,18 +201,19 @@ def html_to_markdown(html: str, *, links: bool = True) -> str:
         return ""
     tree = LexborHTMLParser(clean_html(html))
     root = tree.body or tree.root
-    out = _md(root, links) if root else ""
+    try:
+        out = _md(root, links) if root else ""
+    except RecursionError:  # thousands of nested tags: plain text beats losing the page
+        out = root.text(separator="\n")
     return _BLANKS.sub("\n\n", "\n".join(ln.rstrip() for ln in out.splitlines())).strip()
 
 
-def _md(node, links: bool) -> str:
+def _md(node, links: bool, quotes: int = 0) -> str:
     parts = []
     for child in node.iter(include_text=True):
         tag = child.tag
         if tag == "-text":
-            parts.append(
-                _WS.sub(" ", htmllib.unescape(child.text_content or "")).replace("\n", " ")
-            )
+            parts.append(_WS.sub(" ", child.text_content or "").replace("\n", " "))
         elif tag in _SKIP or tag.startswith("-"):
             continue
         elif tag == "pre":
@@ -196,27 +223,29 @@ def _md(node, links: bool) -> str:
         elif tag == "br":
             parts.append("\n")
         elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            parts.append(f"\n\n{'#' * int(tag[1])} {_md(child, links).strip()}\n\n")
+            parts.append(f"\n\n{'#' * int(tag[1])} {_md(child, links, quotes).strip()}\n\n")
         elif tag == "li":
-            parts.append(f"\n- {_md(child, links).strip()}")
+            parts.append(f"\n- {_md(child, links, quotes).strip()}")
         elif tag in ("ul", "ol"):
-            parts.append(f"\n{_md(child, links)}\n")
+            parts.append(f"\n{_md(child, links, quotes)}\n")
         elif tag == "blockquote":
-            inner = _md(child, links).strip()
-            parts.append("\n\n" + "\n".join(f"> {ln}" for ln in inner.splitlines()) + "\n\n")
+            inner = _md(child, links, quotes + 1).strip()
+            if quotes < MAX_QUOTES:  # each level marks every line again
+                inner = "\n".join(f"> {ln}" for ln in inner.splitlines())
+            parts.append(f"\n\n{inner}\n\n")
         elif tag == "a":
-            text = _md(child, links).strip()
+            text = _md(child, links, quotes).strip()
             href = child.attributes.get("href") or ""
             use = links and href.startswith("http") and text and text != href
             parts.append(f"[{text}]({href})" if use else text or href)
         elif tag in ("td", "th"):
-            parts.append(f" {_md(child, links).strip()} |")
+            parts.append(f" {_md(child, links, quotes).strip()} |")
         elif tag == "tr":
-            parts.append(f"\n|{_md(child, links)}")
+            parts.append(f"\n|{_md(child, links, quotes)}")
         elif tag in _BLOCK:
-            parts.append(f"\n\n{_md(child, links).strip()}\n\n")
+            parts.append(f"\n\n{_md(child, links, quotes).strip()}\n\n")
         else:
-            parts.append(_md(child, links))
+            parts.append(_md(child, links, quotes))
     return "".join(parts)
 
 
@@ -242,7 +271,7 @@ def json_ld(html: str) -> list[dict]:
     items = []
     for node in LexborHTMLParser(html).css('script[type="application/ld+json"]'):
         try:
-            data = json.loads(node.text())
+            data = loads(node.text())
         except ValueError:
             continue
         for d in data if isinstance(data, list) else [data]:
@@ -257,7 +286,7 @@ def script_json(html: str, selector: str):
     if not node:
         return None
     try:
-        return json.loads(node.text())
+        return loads(node.text())
     except ValueError:
         return None
 
@@ -272,5 +301,5 @@ def assigned_json(html: str, var: str, *, js_undefined: bool = False):
         text = re.sub(r"([:\[,]\s*)undefined(?=\s*[,}\]])", r"\1null", text)
     try:
         return _JSON.raw_decode(text)[0]
-    except ValueError:
+    except (ValueError, RecursionError):
         return None

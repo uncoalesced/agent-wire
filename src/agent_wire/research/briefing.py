@@ -32,7 +32,8 @@ async def digest(wire, period: str = "daily", *, trending: bool = True, save: bo
             out.append(f"- [{c.title}]({c.lead.hit.url}) · {', '.join(c.sources)} · "
                        f"{engagement_line(c.engagement)} · {c.momentum(r.plan.until)}")  # fmt: skip
     if trending:
-        r, _, _ = await wire.research_result("", days=days, depth="quick", store=False)
+        r, _, _ = await wire.research_result("", days=days, depth="quick", store=False,
+                                             verify_links=False)  # fmt: skip
         out += ["", "## Trending everywhere"]
         out += [f"- **{t['topic']}** · {t['momentum']} · {', '.join(t['sources'])}"
                 for t in r.topics[:8]]  # fmt: skip

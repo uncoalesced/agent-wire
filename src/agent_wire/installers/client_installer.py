@@ -102,25 +102,39 @@ def server_entry(profile: str, wire_home: Path) -> dict:
 # ---- file helpers -------------------------------------------------------------------------------
 def _write(path: Path, text: str, t: Target, r: Result) -> None:
     if not t.dry_run:
+        shown, path = path, path.resolve()  # a symlinked config stays a symlink
         path.parent.mkdir(parents=True, exist_ok=True)
-        old = path.read_text(encoding="utf-8") if path.exists() else None
+        old = _read(path) if path.exists() else None
         if old != text:
             if old is not None and path not in t.backed_up:
-                shutil.copy2(path, path.with_name(path.name + ".bak"))
+                bak = path.with_name(path.name + ".bak")  # the file as it was before agent-wire
+                shutil.copy2(path, path.with_name(path.name + ".bak2") if bak.exists() else bak)
                 t.backed_up.add(path)
             tmp = path.with_name(path.name + ".tmp")
             tmp.write_text(text, encoding="utf-8")
             if old is not None:
                 shutil.copymode(path, tmp)
             os.replace(tmp, path)
+        path = shown
     r.files.append(path)
 
 
 def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+    return path.read_text(encoding="utf-8-sig") if path.exists() else ""  # Notepad adds a BOM
 
 
-def _merge_json(path: Path, section: str, entry: dict, t: Target, r: Result) -> None:
+def _keep_yours(entry: dict, old: object) -> dict:
+    """Our command, args and WIRE_HOME; every other key and variable the user set stays."""
+    if not isinstance(old, dict) or "command" not in old:
+        return entry
+    env = old.get("env")
+    kept = {k: old[k] for k in ("tools",) if k in old}  # the tools you allowed, not ours again
+    return {**old, **entry, **kept,
+            "env": {**(env if isinstance(env, dict) else {}), **entry["env"]}}  # fmt: skip
+
+
+def _merge_json(path: Path, section: str, entry: dict, t: Target, r: Result,
+                top: dict | None = None) -> None:  # fmt: skip
     raw = _read(path).strip()
     try:
         data = json.loads(raw) if raw else {}
@@ -130,30 +144,68 @@ def _merge_json(path: Path, section: str, entry: dict, t: Target, r: Result) -> 
         ) from e
     if not isinstance(data, dict):
         raise ValueError(f"{path} does not hold a JSON object")  # noqa: TRY004 - CLI reports ValueError
-    data.setdefault(section, {})[SERVER] = entry
+    data.update(top or {})
+    servers = data.get(section) or {}
+    if not isinstance(servers, dict):
+        raise ValueError(f"{path}: {section} is not an object; add agent_wire by hand")  # noqa: TRY004
+    data[section] = {**servers, SERVER: _keep_yours(entry, servers.get(SERVER))}
     _write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", t, r)
 
 
-def _toml_block(entry: dict) -> str:
-    args = ", ".join(json.dumps(a) for a in entry["args"])
-    env = ", ".join(f"{k} = {json.dumps(v)}" for k, v in entry["env"].items())
-    return f"[mcp_servers.{SERVER}]\ncommand = {json.dumps(entry['command'])}\nargs = [{args}]\nenv = {{ {env} }}\n"
+_TOML_HEADER = re.compile(r"""\s*\[\[?\s*([\w."'\- ]+?)\s*\]\]?\s*(#.*)?""")
+
+
+def _toml_value(v: object) -> str:
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_value(x)}" for k, x in v.items()) + " }"
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    return json.dumps(v, ensure_ascii=False, default=str)
+
+
+def _toml_key(k: str) -> str:
+    return k if re.fullmatch(r"[\w-]+", k, re.ASCII) else json.dumps(k, ensure_ascii=False)
+
+
+def _cut_toml_server(text: str) -> tuple[str, str]:
+    """(text before, text after) our table and its subtables, such as [mcp_servers.agent_wire.env].
+    Comments and blank lines above the next table belong to that table, so they stay."""
+    before, after, held, inside, found = [], [], [], False, False
+    for line in text.splitlines(keepends=True):
+        if m := _TOML_HEADER.fullmatch(line.rstrip("\n")):
+            name = re.sub(r"""["'\s]""", "", m[1])
+            inside = f"{name}.".startswith(f"mcp_servers.{SERVER}.")
+            if not inside:
+                (after if found else before).extend(held)
+            found, held = found or inside, []
+        if not inside:
+            (after if found else before).append(line)
+        elif not line.strip() or line.lstrip().startswith("#"):
+            held.append(line)
+        else:
+            held = []
+    return "".join(before), "".join(after + held)
 
 
 def _merge_toml(path: Path, entry: dict, t: Target, r: Result) -> None:
     text = _read(path)
-    block = _toml_block(entry)
-    existing = re.compile(rf"(?ms)^\[mcp_servers\.{SERVER}\]\n.*?(?=^\[|\Z)")
-    if existing.search(text):
-        text = existing.sub(lambda _: block + "\n", text, count=1).rstrip() + "\n"
-    else:
-        text = (text.rstrip() + "\n\n" if text.strip() else "") + block
     try:
-        tomllib.loads(text)  # never leave Codex a config it can't parse
+        before = tomllib.loads(text)
+        servers = before.get("mcp_servers") or {}
+        entry = _keep_yours(entry, servers.get(SERVER))
+        block = "".join(f"{_toml_key(k)} = {_toml_value(v)}\n" for k, v in entry.items())
+        head, tail = _cut_toml_server(text)
+        head = head.rstrip() + "\n\n" if head.strip() else ""
+        tail = "\n" + tail.lstrip("\n") if tail.strip() else ""
+        text = f"{head}[mcp_servers.{SERVER}]\n{block}{tail}".rstrip() + "\n"
+        after = tomllib.loads(text)  # never leave Codex a config it can't parse
     except tomllib.TOMLDecodeError as e:
         raise ValueError(
             f"{path}: merged config would not parse ({e}); add agent_wire by hand"
         ) from e
+    before["mcp_servers"] = {**servers, SERVER: entry}
+    if after != before:
+        raise ValueError(f"{path}: cannot merge without changing other settings; add it by hand")
     _write(path, text, t, r)
 
 
@@ -162,8 +214,12 @@ def _merge_hermes_yaml(path: Path, entry: dict, t: Target, r: Result) -> None:
     if re.search(rf"(?m)^\s+{SERVER}:\s*$", text):
         r.notes.append(f"{path} already registers {SERVER}; left unchanged")
         return
-    block = (f"  {SERVER}:\n    command: {entry['command']}\n    args: {json.dumps(entry['args'])}\n"
-             f"    env:\n      WIRE_HOME: {json.dumps(entry['env']['WIRE_HOME'])}\n")  # fmt: skip
+    # YAML siblings must line up, so copy the indent of the first server already there.
+    text += "" if not text or text.endswith("\n") else "\n"
+    child = re.search(r"(?m)^mcp_servers:[ \t]*\n(?:[ \t]*(?:#.*)?\n)*( +)\S", text)
+    i = child[1] if child else "  "
+    block = (f"{i}{SERVER}:\n{i}  command: {entry['command']}\n{i}  args: {json.dumps(entry['args'])}\n"
+             f"{i}  env:\n{i}    WIRE_HOME: {json.dumps(entry['env']['WIRE_HOME'])}\n")  # fmt: skip
     if re.search(r"(?m)^mcp_servers:\s*$", text):
         text = re.sub(r"(?m)^mcp_servers:[ \t]*\n", lambda m: m[0] + block, text, count=1)
     elif re.search(r"(?m)^mcp_servers:", text):
@@ -278,14 +334,14 @@ def _roo(t: Target, r: Result) -> None:
 
 def _gemini(t: Target, r: Result) -> None:
     base = t.home / ".gemini" / "extensions" / "agent-wire"
-    manifest = {
+    path = base / "gemini-extension.json"
+    ours = {
         "name": "agent-wire",
         "version": __version__,
         "description": "Live web and platform access: token-compressed, privacy-firewalled.",
         "contextFileName": "GEMINI.md",
-        "mcpServers": {SERVER: server_entry(t.profile, base / ".wire")},
     }
-    _write(base / "gemini-extension.json", json.dumps(manifest, indent=2) + "\n", t, r)
+    _merge_json(path, "mcpServers", server_entry(t.profile, base / ".wire"), t, r, ours)
     _write(base / "GEMINI.md", _body(asset("SKILL.md")), t, r)
 
 
@@ -323,7 +379,8 @@ def _remote(name: str, label: str, extra: str = ""):
             f"{label} reaches agent-wire over HTTPS; nothing is written to disk",
             "server URL: https://<your-host>/mcp   transport: streamable HTTP",
             "start it (token from WIRE_TOKEN, 16+ characters): "
-            + "uvx agent-wire-cli serve --transport http --remote --port 8765",
+            + "uvx agent-wire-cli serve --transport http --remote --port 8765 "
+            "--allowed-host <your-host>",
             "remote mode is anonymous only: no wire_me, no vault, no private addresses",
             "never expose it publicly without authentication: set a token or put OAuth in front",
         ]
@@ -387,9 +444,9 @@ def install(client: str, *, project: Path, home: Path, profile: str = "standard"
         r = Result(name)
         try:
             WRITERS[name](target, r)
-        except ValueError as e:
+        except (ValueError, OSError) as e:  # one locked or odd file must not stop the others
             if len(names) == 1:
-                raise
+                raise ValueError(str(e)) from e
             r.error = str(e)
         results.append(r)
     return results

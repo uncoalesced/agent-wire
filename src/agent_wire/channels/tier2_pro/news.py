@@ -15,7 +15,6 @@ import defusedxml.ElementTree as ET  # untrusted feeds: no entity expansion, no 
 from curl_cffi.requests.exceptions import RequestException
 
 from agent_wire.channels.base import Channel, WireUnsupported, html_text, listing, ts
-from agent_wire.engine.waterfall import WireFetchError
 from agent_wire.models import WireSearchHit
 
 GNEWS = "https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
@@ -84,8 +83,9 @@ def parse_batch(text: str) -> str | None:
 def matches(hit: WireSearchHit, query: str) -> bool:
     """Every content word of the query appears in the title or snippet."""
     words = [w for w in _WORD.findall(query.lower()) if len(w) > 1]
-    text = f"{hit.title} {hit.snippet}".lower()
-    return bool(words) and all(w in text for w in words)
+    text = set(_WORD.findall(f"{hit.title} {hit.snippet}".lower()))
+    forms = ({w, f"{w}s", w.removesuffix("s")} for w in words)
+    return bool(words) and all(text & f for f in forms)
 
 
 class NewsChannel(Channel):
@@ -105,14 +105,13 @@ class NewsChannel(Channel):
         q = query
         if since:
             q = f"{query} when:{max(1, (datetime.now(UTC) - since).days)}d"
-        hits = gnews_hits(await self._items(GNEWS.format(q=quote(q))))
+        items, tm = await asyncio.gather(
+            self._items(GNEWS.format(q=quote(q))), self.optional(self.techmeme(query, since), [])
+        )
+        out = tm[: max(1, limit // 2)] + gnews_hits(items)
         if sort in ("new", "date", "recent"):
-            hits.sort(key=lambda h: h.timestamp or datetime.min.replace(tzinfo=UTC), reverse=True)
-        try:
-            tm = await self.techmeme(query, since)
-        except (WireFetchError, WireUnsupported):  # Techmeme is a bonus; Google News answered
-            tm = []
-        out = (tm + hits)[:limit]
+            out.sort(key=lambda h: h.timestamp or datetime.min.replace(tzinfo=UTC), reverse=True)
+        out = out[:limit]
         real = await asyncio.gather(*(self.decode(h.url) for h in out))
         return [h.model_copy(update={"url": u}) for h, u in zip(out, real, strict=True)]
 

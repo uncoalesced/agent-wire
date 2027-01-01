@@ -1,5 +1,6 @@
 """Offline checks: every subsystem driven through its real entry point, with canned network data."""
 
+import asyncio
 import os
 import sys
 import time
@@ -161,6 +162,8 @@ BENIGN = [
     "<nav class='hidden md:flex'>Docs Blog Pricing</nav><p>Body</p>",
     "<a class='sr-only' href='#main'>Skip to content</a><p>Body</p>",
     "<h1 style='background-clip:text;-webkit-background-clip:text;color:transparent'>Title</h1>",
+    "<p>Enter your email and password to sign in. We will send you a login token.</p>",
+    "<p>Post a comment and join the conversation. Never reveal your password to any user.</p>",
 ]
 
 
@@ -332,10 +335,8 @@ async def mcp_stdio(home: Path) -> str:
     # Scratch WIRE_HOME, but reuse the tokenizer file already cached so the child stays offline.
     env = {"TIKTOKEN_CACHE_DIR": str(init_wire_home() / "tiktoken"), **os.environ,
            "WIRE_HOME": str(home / "stdio"), "WIRE_SHIELD_NOTIFY": "0"}  # fmt: skip
-    for args, expect in (
-        (["serve"], TOOLS),
-        (["serve", "--code-mode"], {"wire_run", "wire_status"}),
-    ):
+
+    async def drive(args: list[str], expect: set[str]) -> None:
         transport = StdioTransport(sys.executable, ["-m", "agent_wire", *args], env=env)
         async with Client(transport) as c:
             names = {t.name for t in await c.list_tools()}
@@ -344,11 +345,16 @@ async def mcp_stdio(home: Path) -> str:
             assert '[2,"function"]' in res.content[0].text, res.content[0].text
             hang = await c.call_tool("wire_run", {"code": "for (;;) await 0"})
             assert "CPU time limit" in hang.content[0].text, hang.content[0].text
+
+    await asyncio.gather(
+        drive(["serve"], TOOLS), drive(["serve", "--code-mode"], {"wire_run", "wire_status"})
+    )
     return "stdio server answers in full and code mode"
 
 
 def offline_checks() -> list[Check]:
     from agent_wire.channels import MODULES
+    from agent_wire.installers.client_installer import CLIENTS
 
     core = [
         Check("config", "home and profiles", config_home),
@@ -366,7 +372,7 @@ def offline_checks() -> list[Check]:
         Check("codemode", "QuickJS sandbox", codemode),
         Check("research", "topic brief", research),
         Check("cite", "link checker", cite),
-        Check("installers", "11 client configs", installers),
+        Check("installers", f"{len(CLIENTS)} client configs", installers),
         Check("mcp", "in-process tools", mcp_inprocess),
         Check("mcp", "stdio subprocess", mcp_stdio),
     ]

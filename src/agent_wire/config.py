@@ -27,6 +27,13 @@ PROFILES = {
 }
 
 
+PQ_ONLY_ENV = "WIRE_PQ_ONLY"  # "1": refuse any connection without post-quantum key exchange
+
+
+def pq_only() -> bool:
+    return os.environ.get(PQ_ONLY_ENV) == "1"
+
+
 def _client_dir(path: Path) -> Path | None:
     for p in (path, *path.parents):
         if p.name in CLIENT_DIRS:
@@ -36,7 +43,7 @@ def _client_dir(path: Path) -> Path | None:
 
 def resolve_wire_home() -> Path:
     if env := os.environ.get("WIRE_HOME"):
-        return Path(env)
+        return Path(env).expanduser()
     # Claude Code's per-plugin data dir survives plugin updates; the plugin root does not.
     if data := os.environ.get("CLAUDE_PLUGIN_DATA"):
         return Path(data)

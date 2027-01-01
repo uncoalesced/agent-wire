@@ -85,7 +85,8 @@ def test_out_of_memory_is_named_not_null():
     assert box("let a = []; for (;;) a.push([a])").error == oom
     # QuickJS rejects with a bare null when it can't allocate the error; say what that means.
     nested = box("let a = []; for (;;) a.push({x: [1, 2, 3]})").error
-    assert nested.startswith("Uncaught: null") and "64 MB memory limit" in nested
+    assert nested == oom or nested.startswith("Uncaught: null")
+    assert "64 MB memory limit" in nested
 
 
 def test_bad_wire_arguments_point_at_the_script_line():

@@ -1,10 +1,9 @@
 """4-layer outbound privacy firewall: keeps the user's cookies, identity and PII away from the LLM."""
 
 import ipaddress
+import json
 import re
 from urllib.parse import unquote, urlsplit
-
-import orjson
 
 from agent_wire.shield import events as ev
 
@@ -30,24 +29,35 @@ BLOCKED_PRIVATE_PATHS = (
     "/password", "/sessions", "/ads_manager",
 )  # fmt: skip
 _BLOCKED_SEGMENTS = frozenset(p.lstrip("/") for p in BLOCKED_PRIVATE_PATHS)
+# Words that are private on one site and ordinary on others.
+_BLOCKED_ON_HOST = {
+    "reddit.com": frozenset({"message", "prefs", "room"}),
+    "linkedin.com": frozenset({"messaging", "psettings", "mypreferences"}),
+    "instagram.com": frozenset({"direct", "direct_v2", "accounts"}),
+    "x.com": frozenset({"dm"}),
+    "twitter.com": frozenset({"dm"}),
+}
+_LOGIN_PAGE = ["accounts", "login"]  # where an expired session lands: must read as a login wall
 
 
-def _path_segments(path: str) -> set[str]:
+def _path_segments(path: str) -> tuple[set[str], list[str]]:
     """Every segment the server may see: percent-decoded until stable, `;params` and dot-segments
-    resolved (as curl does), plus the raw ones, so no spelling of /settings slips past."""
+    resolved (as curl does), plus the raw ones, so no spelling of /settings slips past. File
+    extensions are dropped (/settings.json). Also the resolved path on its own."""
     for _ in range(8):
         decoded = unquote(path)
         if decoded == path:
             break
         path = decoded
     raw = [seg.split(";")[0] for seg in path.lower().replace("\\", "/").split("/")]
+    raw = [seg if seg in (".", "..") else seg.split(".")[0] or seg for seg in raw]
     resolved: list[str] = []
     for seg in raw:
         if seg == "..":
             resolved and resolved.pop()
-        elif seg != ".":
+        elif seg not in ("", "."):
             resolved.append(seg)
-    return {*raw, *resolved}
+    return {*raw, *resolved}, resolved
 
 
 def check_request(method: str, url: str, *, authenticated: bool) -> None:
@@ -62,7 +72,15 @@ def check_request(method: str, url: str, *, authenticated: bool) -> None:
         ev.record("outbound", "authenticated-write", ev.T2,
                   f"cookie-bearing {method.upper()} request", ev.REFUSED, url=url)  # fmt: skip
         raise WirePrivacyBlockError(f"authenticated {method} blocked: read-only only")
-    if blocked := _BLOCKED_SEGMENTS.intersection(_path_segments(urlsplit(url).path)):
+    parts = urlsplit(url)
+    host, words = (parts.hostname or "").rstrip("."), _BLOCKED_SEGMENTS
+    for domain, extra in _BLOCKED_ON_HOST.items():
+        if host == domain or host.endswith("." + domain):
+            words = words | extra
+    segments, resolved = _path_segments(parts.path)
+    if resolved == _LOGIN_PAGE:
+        segments = segments - {"accounts"}
+    if blocked := words & segments:
         ev.record("outbound", "private-path", ev.T2,
                   f"cookie-bearing request to /{min(blocked)}", ev.REFUSED, url=url)  # fmt: skip
         raise WirePrivacyBlockError(f"private account path blocked: /{min(blocked)}")
@@ -87,8 +105,28 @@ def strip_sensitive_keys(obj):
     return obj
 
 
+_LONE_SURROGATE = re.compile(
+    r"\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\u[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|(?<!\\u[dD][89abAB][0-9a-fA-F]{2})\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+)
+
+
+def _no_constant(name: str):
+    raise ValueError(f"bad JSON: {name}")
+
+
+def loads(raw: bytes | str):
+    """json.loads for text a server sent: whatever is wrong with it is a ValueError, and half an
+    emoji becomes U+FFFD instead of a string that cannot be encoded later."""
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8-sig")
+    try:
+        return json.loads(_LONE_SURROGATE.sub(r"\\ufffd", text), parse_constant=_no_constant)
+    except RecursionError:
+        raise ValueError("bad JSON: nested too deeply") from None
+
+
 def parse_json(raw: bytes | str):
-    return strip_sensitive_keys(orjson.loads(raw))
+    return strip_sensitive_keys(loads(raw))
 
 
 # Layer 4: scrubber for reflected secrets, private IPs and (when authenticated) emails.
@@ -144,10 +182,12 @@ def _is_private_ip(s: str) -> bool:
 def _ip_repl(m: re.Match) -> str:
     s, text = m[0], m.string
     before = text[m.start() - 1] if m.start() else " "
-    after = text[m.end()] if m.end() < len(text) else " "
-    if before.isalnum() or before in "._" or after.isalnum() or after in "._":
+    after = text[m.end() : m.end() + 2] + "  "
+    dotted = after[0] == "." and (after[1].isalnum() or after[1] in "._")
+    if before.isalnum() or before in "._" or after[0].isalnum() or after[0] == "_" or dotted:
         return s  # part of a longer token: std::vector, 1.2.3.4.5
-    return "[PRIVATE_IP]" if _is_private_ip(s) else s
+    colon = ":" if s.endswith(":") and not s.endswith("::") else ""  # "fd00::1: refused"
+    return f"[PRIVATE_IP]{colon}" if _is_private_ip(s.removesuffix(colon)) else s
 
 
 def chunks(text: str, size: int):

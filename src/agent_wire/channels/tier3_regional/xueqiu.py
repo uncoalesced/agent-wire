@@ -1,5 +1,6 @@
 """Xueqiu (雪球): stock quotes and hot discussions, after priming the anonymous xq_a_token cookie."""
 
+import asyncio
 import re
 from urllib.parse import quote, urlsplit
 
@@ -34,34 +35,40 @@ class XueqiuChannel(Channel):
     def __init__(self, ctx):
         super().__init__(ctx)
         self._primed = False
+        self._prime_lock = asyncio.Lock()
 
     async def _get(self, url: str) -> Fetched:
-        if not self._primed:  # anonymous visitor cookie, kept in the shared chrome session
-            home = await self.ctx.pool.get("https://xueqiu.com/", impersonate="chrome")
-            self._primed = home.ok  # a failed visit is retried on the next call
-        f = await self.ctx.pool.get(
-            url, impersonate="chrome", headers={"Referer": "https://xueqiu.com/"}
-        )
-        if not f.ok:
-            raise WireFetchError(
-                f"xueqiu: HTTP {f.status}; its WAF needs a JS challenge: install the stealth extra "
-                "or run `wire auth login xueqiu.com`"
+        for retry in (self._primed, False):  # a cookie from an earlier call may have expired
+            async with self._prime_lock:
+                if not self._primed:  # anonymous visitor cookie, kept in the shared session
+                    home = await self.ctx.pool.get("https://xueqiu.com/", impersonate="chrome")
+                    self._primed = home.ok  # a failed visit is retried on the next call
+            f = await self.ctx.pool.get(
+                url, impersonate="chrome", headers={"Referer": "https://xueqiu.com/"}
             )
-        return f
+            if f.ok:
+                return f
+            self._primed = False
+            if not retry:
+                break
+        raise WireFetchError(f"xueqiu: HTTP {f.status}; it refuses visitors without a browser")
 
     async def _stock(self, url: str, symbol: str, include_comments: bool):
-        f = await self._get(
+        quoted = self._get(
             f"https://stock.xueqiu.com/v5/stock/quote.json?symbol={quote(symbol)}&extend=detail"
         )
-        info = parse_quote(parse_json(f.content))
+        comments = []
         if include_comments:
-            try:
-                s = await self._get("https://xueqiu.com/query/v1/symbol/search/status.json?count=15&comment=0"
-                                    f"&symbol={quote(symbol)}&hl=0&source=all&sort=alpha&page=1")  # fmt: skip
-                info["comments"] = parse_statuses(parse_json(s.content))
-            except (WireFetchError, ValueError):
-                pass
-        return self.doc(f, url, **info)
+            said = self.optional(self._statuses(symbol), [], "comments")
+            f, comments = await asyncio.gather(quoted, said)
+        else:
+            f = await quoted
+        return self.doc(f, url, comments=comments, **parse_quote(parse_json(f.content)))
+
+    async def _statuses(self, symbol: str) -> list[WireComment]:
+        f = await self._get("https://xueqiu.com/query/v1/symbol/search/status.json?count=15&comment=0"
+                            f"&symbol={quote(symbol)}&hl=0&source=all&sort=alpha&page=1")  # fmt: skip
+        return parse_statuses(parse_json(f.content))
 
     async def read(self, url, *, query=None, section=None, include_comments=True):
         m = re.search(r"/S/([\w.]+)", urlsplit(url).path)

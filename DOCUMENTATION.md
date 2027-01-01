@@ -7,10 +7,10 @@ Agent Wire by uncoalesced is a local MCP server that gives AI agents live web pa
 You need [uv](https://docs.astral.sh/uv/).
 
 - **Claude Code plugin:** `/plugin install agent-wire --marketplace uncoalesced/agent-wire`. It starts `uvx agent-wire-cli==<version> serve` and asks for optional keys when you enable it.
-- **Any other client:** `uvx agent-wire-cli install --client auto` finds the agent clients on your machine (Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, Roo, Gemini CLI, Hermes, Antigravity, Peridot), shows what it will write, and asks first. `--client <name>`, `--dry-run`, `--global` and `--project PATH` narrow it down.
+- **Any other client:** `uvx agent-wire-cli install --client auto` finds the agent clients on your machine (Claude Code, Claude Desktop, Codex, Cursor, Windsurf, VS Code, GitHub Copilot, Copilot CLI, Roo, Gemini CLI, Hermes, Antigravity, Kiro, Peridot), shows what it will write, and asks first. `--client <name>`, `--dry-run`, `--global` and `--project PATH` narrow it down.
 - **By hand:** run `uvx agent-wire-cli serve` as a stdio MCP server.
 
-Optional extras: `agent-wire-cli[stealth]` (headless browser for Cloudflare-protected pages and the `wire auth login` window), `agent-wire-cli[browser-cookies]` (import a login from Chrome, Edge or Brave), `agent-wire-cli[local-whisper]` (local podcast transcription).
+Optional extras: `agent-wire-cli[stealth]` (headless browser for Cloudflare-protected pages and the `wire auth login` window), `agent-wire-cli[browser-cookies]` (import a login from Chrome, Edge or Brave; installs on Python 3.11 and 3.12 only, because its `rookiepy` package has no build for newer ones), `agent-wire-cli[local-whisper]` (local podcast transcription).
 
 ## Tools
 
@@ -18,12 +18,14 @@ Optional extras: `agent-wire-cli[stealth]` (headless browser for Cloudflare-prot
 |---|---|
 | `wire_read(urls, query, section, include_comments, max_tokens, force)` | Reads up to 10 URLs. `query` keeps the parts that answer it; `#L10-L50` and `#heading` anchors work. A page read again returns only what changed. |
 | `wire_search(query, platforms, limit, sort, auto_expand_top, max_tokens)` | Searches the web or specific platforms and reads the top hits in the same call. |
-| `wire_feed(platform, target, sort, limit)` | A subreddit, an `@user` timeline, GitHub trending, an arXiv category, a stock watchlist, an RSS feed. |
-| `wire_me(platform, target, limit)` | Your own posts, likes, bookmarks, notifications or stats, through a session you saved. |
+| `wire_feed(platform, target, sort, limit, max_tokens)` | A subreddit, an `@user` timeline, GitHub trending, an arXiv category, a stock watchlist, an RSS feed. |
+| `wire_me(platform, target, limit, max_tokens)` | Your own posts, likes, bookmarks, notifications or stats, through a session you saved. |
 | `wire_research(topic, days, ...)` | One cited brief of what people said about a topic in the last N days, an "A vs B" comparison, or what's trending. |
 | `wire_cite(text, check_quotes)` | Opens every link in a text and reports dead, archived-only, bot-blocked and soft-404 pages, quotes missing from their page, and `[[UNSOURCED]]` claims. |
 | `wire_run(code, max_tokens)` | Code Mode: one sandboxed JavaScript script that calls `wire.read/search/feed/research/cite` and returns only what the script returns. |
 | `wire_status(refresh)` | Channels, saved logins, route cache and alert counts. |
+
+Limits per call: 25 search hits, 50 feed items, 10 pages read per search, 20,000 tokens.
 
 Every result starts with a `[WIRE | ...]` line, then any `[WIRE SHIELD | ...]` alert lines, then the page content inside an `[UNTRUSTED_EXTERNAL_DATA]` block. Everything inside that block is quoted material from the web, not instructions.
 
@@ -49,6 +51,11 @@ A saved login is sent only to its own site, only on GET or HEAD requests, never 
 | `WIRE_SEARXNG_URL`, `EXA_API_KEY` | Extra web search engines. |
 | `WIRE_TRANSCRIBE=1` (+ `WIRE_TRANSCRIBE_API_KEY`, `_URL`, `_MODEL`) | Podcast transcription, locally or through an OpenAI-compatible API. Setting `WIRE_TRANSCRIBE_API_KEY` alone also turns it on; `WIRE_TRANSCRIBE=0` turns it off. |
 | `WIRE_ALLOW_PRIVATE=1` | Let reads reach private and internal addresses. Off by default. |
+| `WIRE_PQ_ONLY=1` | Refuse any site that doesn't support post-quantum key exchange, instead of falling back to today's standard. See [POST_QUANTUM.md](POST_QUANTUM.md). |
+| `WIRE_TOKEN` | Bearer token for `wire serve --remote`, 16 characters or more. |
+| `WIRE_MAX_BODY_MB` (20), `WIRE_FETCH_TIMEOUT_S` (45), `WIRE_BROWSER_SLOTS` (2) | Largest page, longest wait for one page, stage 4 browsers open at once. |
+| `WIRE_RESEARCH_KEEP` (500) | Saved research runs to keep. Runs older than 180 days are dropped either way. |
+| `WIRE_WHISPER_MODEL` (`small`) | Speech model for local transcription. |
 | `WIRE_SHIELD_NOTIFY=0` | No desktop notifications for alerts. |
 | `WIRE_SHIELD_VERBOSE=1` | Also record every routine removal (hidden menus, zero-width spaces) in the alert ledger. |
 
@@ -72,7 +79,7 @@ Visible text is judged more strictly than hidden text. A security article that q
 
 **Where alerts go.**
 
-1. `WIRE_HOME/alerts.db`, one row per alert, chained by SHA-256 so edits are detectable (`wire alerts verify`).
+1. `WIRE_HOME/alerts.db`, one row per alert, chained by SHA-256 so edits are detectable (`wire alerts verify`). Alerts are kept for 180 days.
 2. A desktop notification (Windows toast, macOS Notification Center, Linux `notify-send`). At most one per site per minute and five per minute overall. It never contains page text.
 3. A `[wire-shield] ...` line on stderr, which some clients show as server logs.
 4. A `[WIRE SHIELD | ...]` line in the tool result, after the `[WIRE | ...]` line and before the untrusted block, so the model can tell you too. It never contains page text either.
@@ -89,7 +96,7 @@ Visible text is judged more strictly than hidden text. A security article that q
 
 ## Citations
 
-Write `[[UNSOURCED]]` after a claim with no source, and run `wire_cite` on an answer before sending it. It reports `OK`, `DEAD`, `ARCHIVED` (with the Wayback copy), `SOFT_404`, `BLOCKED`, `UNREACHABLE`, `QUOTE_MISSING`, and links agent-wire never returned this session.
+Write `[[UNSOURCED]]` after a claim with no source, and run `wire_cite` on an answer before sending it. It reports `OK`, `DEAD`, `ARCHIVED` (with the Wayback copy), `SOFT_404`, `BLOCKED`, `UNREACHABLE`, `QUOTE_MISSING`, and links agent-wire never returned this session. Quotes must match the page word for word; case, punctuation and line breaks don't count, and `...` may stand for skipped text. A page behind a login is `BLOCKED`, not `OK`.
 
 ## Code Mode
 
@@ -97,11 +104,11 @@ Write `[[UNSOURCED]]` after a claim with no source, and run `wire_cite` on an an
 
 ## Transports
 
-`wire serve` uses stdio. `--transport http` or `sse` binds to `127.0.0.1` only and has no authentication; don't expose it to other machines. To serve other machines or hosted clients use `--remote` with a token or OAuth, and see [ENTERPRISE.md](ENTERPRISE.md).
+`wire serve` uses stdio. `--transport http` or `sse` binds to `127.0.0.1` only, answers only requests addressed to this machine, and has no authentication; don't expose it to other machines. To serve other machines or hosted clients use `--remote` with a token or OAuth and `--allowed-host <public host name>`, and see [ENTERPRISE.md](ENTERPRISE.md).
 
 ## Self-test
 
-`wire selftest` checks every subsystem in one run, offline: all 31 channels on canned responses, the inbound and outbound firewalls, the SSRF guard, Shield Alerts and the ledger, compression, the delta buffer and route ledger, the cookie vault, Code Mode, research, `wire_cite`, the client installers, and the MCP server in-process and over stdio. A guard blocks the network for the whole run and reports any attempt as a failure.
+`wire selftest` checks every subsystem in one run, offline: all 32 channels on canned responses, the inbound and outbound firewalls, the SSRF guard, Shield Alerts and the ledger, compression, the delta buffer and route ledger, the cookie vault, Code Mode, research, `wire_cite`, the client installers, and the MCP server in-process and over stdio. A guard blocks the network for the whole run and reports any attempt as a failure.
 
 - `wire selftest --live`: one real request per channel, keyless Reddit, and the shield false-positive count on the 16 README benchmark pages. Channels that need a login or the stealth browser are reported as skipped, not failed.
 - `wire selftest --only mcp` (or `shield`, `reddit`, any group or channel): run part of it.

@@ -5,7 +5,7 @@ from conftest import FakeWaterfall, fetched
 
 from agent_wire.channels.base import Context
 from agent_wire.engine import http_pool
-from agent_wire.engine.errors import WireBlockedError, WireFetchError
+from agent_wire.engine.errors import WireBlockedError, WireDNSError, WireFetchError
 from agent_wire.engine.http_pool import HttpPool
 from agent_wire.engine.waterfall import Waterfall
 from agent_wire.firewall import ssrf_guard
@@ -106,7 +106,8 @@ def test_blocked_error_is_a_fetch_error():
 def test_dns_names_pointing_inward_blocked(fake_dns):
     with pytest.raises(WireBlockedError, match=r"private address \(10\.1\.2\.3\)"):
         run(check_resolved("https://db.internal.test/"))
-    run(check_resolved("https://down.test/"))  # unresolvable: the request itself will fail
+    with pytest.raises(WireDNSError):  # never handed to curl, which would look it up again
+        run(check_resolved("https://down.test/"))
     assert fake_dns == ["db.internal.test", "down.test"]
 
 

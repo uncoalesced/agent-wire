@@ -6,6 +6,7 @@ from fastmcp import Client
 
 from agent_wire.channels.base import Context
 from agent_wire.compression.bm25_slicer import count_tokens
+from agent_wire.selftest.fakes import no_network
 from agent_wire.server import DESCRIPTIONS, Wire, create_server
 
 TOOLS = {"wire_run", "wire_read", "wire_search", "wire_feed", "wire_me", "wire_status", "wire_research",
@@ -152,7 +153,8 @@ def test_feed_and_me_errors_are_reported(tmp_path):
 
 
 @pytest.mark.parametrize("profile", ["standard", "local"])
-def test_status_is_fast(tmp_path, profile):
-    out = run(make_wire(tmp_path, {}, profile).status())
-    ms = int(out.split("| ")[2].split("ms")[0])
-    assert ms < 200 and f"profile {profile}" in out
+def test_status_fetches_nothing(tmp_path, profile):
+    attempts = []
+    with no_network(attempts):
+        assert f"profile {profile}" in run(make_wire(tmp_path, {}, profile).status())
+    assert attempts == []

@@ -2,16 +2,19 @@
 
 import asyncio
 import os
+import re
 import shutil
 import subprocess
 from functools import cache
-from urllib.parse import quote, urlsplit
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
 from agent_wire.channels.base import Channel, WireUnsupported, compact_count, listing, on_host, ts
 from agent_wire.compression.anchor_slicer import parse_line_anchor, slice_lines, slice_section
 from agent_wire.engine.errors import WireFetchError
+from agent_wire.firewall.ssrf_guard import decode_host
 from agent_wire.models import WireComment, WireDocument, WireSearchHit
 
 API = "https://api.github.com"
@@ -27,6 +30,24 @@ _SKIP_PATHS = frozenset({
     "search", "security", "settings", "signup", "site", "sponsors", "team", "topics", "trending",
 })  # fmt: skip
 
+# Names that go into an API path: that request carries the user's token, so nothing in a URL or a
+# feed target may steer it to another endpoint.
+_LOGIN = re.compile(r"[A-Za-z0-9_-]{1,100}")
+_REPO = re.compile(r"(?!\.{1,2}(?:/|$))[A-Za-z0-9._-]{1,100}")
+
+
+def valid_login(name: str) -> bool:
+    return bool(_LOGIN.fullmatch(name))
+
+
+def _valid_repo(owner: str, repo: str) -> bool:
+    return valid_login(owner) and bool(_REPO.fullmatch(repo))
+
+
+def _climbs(path: str) -> bool:
+    """The path has a `.` or `..` segment in some spelling (%2e%2e, `\\`)."""
+    return not {".", ".."}.isdisjoint(decode_host(path).replace("\\", "/").split("/"))
+
 
 @cache
 def github_token() -> str | None:
@@ -36,7 +57,9 @@ def github_token() -> str | None:
     # never reads the installer's own gh login.
     if os.environ.get("WIRE_NO_GH_CLI") == "1":
         return None
-    if gh := shutil.which("gh"):
+    gh = shutil.which("gh")
+    # Windows looks in the current folder first: a gh.exe inside a cloned repo must not run.
+    if gh and Path(gh).resolve().parent != Path.cwd():
         try:
             out = subprocess.run(
                 [gh, "auth", "token"], capture_output=True, text=True, timeout=3, check=False
@@ -95,13 +118,15 @@ class GitHubChannel(Channel):
         parts = urlsplit(url)
         host, segs = parts.hostname or "", [s for s in parts.path.split("/") if s]
         anchor = section or parts.fragment or None
+        if _climbs(parts.path):  # no token on this one, so wherever it leads is public
+            return await self.ctx.channel("web").read(url, query=query, section=section)
         if on_host(host, "githubusercontent.com"):
             if len(segs) < 4:  # needs owner/repo/ref/path
                 return await self.ctx.channel("web").read(url, query=query, section=section)
             return await self._blob_raw(url, segs[0], segs[1], "/".join(segs[3:]), url)
-        if host == "gist.github.com" and len(segs) >= 2:
+        if host == "gist.github.com" and len(segs) >= 2 and valid_login(segs[-1]):
             return await self._gist(url, segs[-1])
-        if not segs or segs[0] in _SKIP_PATHS:
+        if not segs or segs[0] in _SKIP_PATHS or not valid_login(segs[0]):
             return await self.ctx.channel("web").read(url, query=query, section=section)
         if len(segs) == 1:
             try:
@@ -109,6 +134,8 @@ class GitHubChannel(Channel):
             except WireFetchError:  # not a real account (a site page): read it as a web page
                 return await self.ctx.channel("web").read(url, query=query, section=section)
         owner, repo = segs[0], segs[1].removesuffix(".git")
+        if not _valid_repo(owner, repo):
+            return await self.ctx.channel("web").read(url, query=query, section=section)
         kind = segs[2] if len(segs) > 2 else ""
         if not kind:
             try:
@@ -169,7 +196,10 @@ class GitHubChannel(Channel):
             return ""
 
     async def _blob_raw(self, raw_url, owner, repo, path, url):
-        f = await self.fetch(raw_url, headers=self._headers(raw=True), archive=False, browser=False)
+        # raw.githubusercontent.com is the only content host that takes (or needs) the token.
+        trusted = urlsplit(raw_url).hostname == urlsplit(RAW).hostname
+        f = await self.fetch(raw_url, headers=self._headers(raw=True) if trusted else None,
+                             archive=False, browser=False)  # fmt: skip
         text = f.text
         lines = parse_line_anchor(url)
         if lines:
@@ -180,7 +210,8 @@ class GitHubChannel(Channel):
         return self.doc(f, url, title=f"{owner}/{repo}: {path}", body=body, metadata=meta)
 
     async def _tree(self, url, owner, repo, ref, path):
-        data, f = await self.api(f"/repos/{owner}/{repo}/contents/{quote(path)}?ref={quote(ref)}")
+        data, f = await self.api(f"/repos/{owner}/{repo}/contents/{quote(unquote(path))}"
+                                 f"?ref={quote(unquote(ref), safe='')}")  # fmt: skip
         entries = data if isinstance(data, list) else [data]
         body = "\n".join(
             f"- `{e['name']}{'/' if e.get('type') == 'dir' else ''}`"
@@ -196,13 +227,21 @@ class GitHubChannel(Channel):
             "labels": ", ".join(lb["name"] for lb in issue.get("labels", [])) or None,
             "comments": issue.get("comments"),
         }
-        if "pull_request" in issue:
-            pr, _ = await self.api(f"/repos/{owner}/{repo}/pulls/{num}")
+        base, wanted = f"/repos/{owner}/{repo}", []
+        is_pr, talk = "pull_request" in issue, include_comments and issue.get("comments")
+        if is_pr:
+            wanted.append(self.optional(self.api(f"{base}/pulls/{num}"), ({}, None), "diff size"))
+        if talk:
+            said = self.api(f"{base}/issues/{num}/comments?per_page=100")
+            wanted.append(self.optional(said, ([], None), "comments"))
+        got = [data for data, _ in await asyncio.gather(*wanted)]
+        if is_pr:
+            pr = got[0]
             meta.update(merged=pr.get("merged"), additions=pr.get("additions"),
                         deletions=pr.get("deletions"), files=pr.get("changed_files"))  # fmt: skip
         comments = []
-        if include_comments and issue.get("comments"):
-            raw, _ = await self.api(f"/repos/{owner}/{repo}/issues/{num}/comments?per_page=100")
+        if talk:
+            raw = got[-1]
             author = (issue.get("user") or {}).get("login")
             comments = [
                 WireComment(
@@ -232,7 +271,7 @@ class GitHubChannel(Channel):
         return self.doc(f, url, title=f"{owner}/{repo} releases", body=body)
 
     async def _commit(self, url, owner, repo, sha):
-        c, f = await self.api(f"/repos/{owner}/{repo}/commits/{sha}")
+        c, f = await self.api(f"/repos/{owner}/{repo}/commits/{quote(unquote(sha))}")
         files = "\n".join(
             f"- `{x['filename']}` +{x.get('additions', 0)} -{x.get('deletions', 0)}"
             for x in c.get("files", [])[:50]
@@ -268,10 +307,12 @@ class GitHubChannel(Channel):
         order = "&sort=stars" if sort in ("top", "stars") else ""
         if since:  # research window: repos active lately plus issues/discussions opened lately
             day = since.date().isoformat()
-            repos, _ = await self.api(f"/search/repositories?q={quote(query)}+pushed:>{day}"
-                                      f"&per_page={limit}&sort=stars")  # fmt: skip
-            issues, _ = await self.api(f"/search/issues?q={quote(query)}+created:>{day}"
-                                       f"&per_page={limit}&sort=comments")  # fmt: skip
+            (repos, _), (issues, _) = await asyncio.gather(
+                self.api(f"/search/repositories?q={quote(query)}+pushed:>{day}"
+                         f"&per_page={limit}&sort=stars"),
+                self.optional(self.api(f"/search/issues?q={quote(query)}+created:>{day}"
+                                       f"&per_page={limit}&sort=comments"), ({}, None)),
+            )  # fmt: skip
             return [_repo_hit(r) for r in repos.get("items", [])[:limit]] + [
                 _issue_hit(i) for i in issues.get("items", [])[:limit]
             ]
@@ -281,9 +322,13 @@ class GitHubChannel(Channel):
     async def person(self, user: str, *, since=None, limit=10) -> WireDocument:
         """GitHub person mode: recent PR velocity, merged count, top and freshest repos."""
         user = user.lstrip("@").strip("/")
+        if not valid_login(user):
+            raise ValueError(f"not a GitHub user name: {user!r}")
         q = f"author:{user}+type:pr" + (f"+created:>{since.date().isoformat()}" if since else "")
-        prs, f = await self.api(f"/search/issues?q={q}&per_page=30&sort=created")
-        repos, _ = await self.api(f"/users/{user}/repos?sort=pushed&per_page=30")
+        (prs, f), (repos, _) = await asyncio.gather(
+            self.api(f"/search/issues?q={q}&per_page=30&sort=created"),
+            self.api(f"/users/{user}/repos?sort=pushed&per_page=30"),
+        )
         merged = sum(
             1 for p in prs.get("items", []) if (p.get("pull_request") or {}).get("merged_at")
         )
@@ -303,12 +348,16 @@ class GitHubChannel(Channel):
 
     async def feed(self, target, *, sort="hot", limit=10):
         t = target.strip().strip("/").removeprefix("https://github.com/")
+        if _climbs(t):
+            raise ValueError(f"not a GitHub feed: {target!r}")
         if t.startswith("trending"):
             url = f"https://github.com/{t}"
             f = await self.fetch(url, archive=False)
             items = parse_trending(f.text)[:limit]
             return self.doc(f, url, title=f"GitHub {t}", body=listing(items))
         if "/" in t:
+            if t.count("/") != 1 or not _valid_repo(*t.split("/")):
+                raise ValueError(f"not a GitHub repository: {target!r}; use owner/repo")
             data, f = await self.api(f"/repos/{t}/issues?state=open&sort=updated&per_page={limit}")
             items = [{"title": f"#{i['number']} {i['title']}", "url": i["html_url"],
                       "meta": [i.get("state"), f"{i.get('comments', 0)} comments"]} for i in data]  # fmt: skip
@@ -316,6 +365,8 @@ class GitHubChannel(Channel):
                 f, f"https://github.com/{t}/issues", title=f"{t} issues", body=listing(items)
             )
         login = t.lstrip("@")
+        if not valid_login(login):
+            raise ValueError(f"not a GitHub user name: {target!r}")
         repos, f = await self.api(f"/users/{login}/repos?sort=updated&per_page={limit}")
         return self.doc(
             f, f"https://github.com/{login}", title=f"@{login} repos", body=_repo_list(repos)

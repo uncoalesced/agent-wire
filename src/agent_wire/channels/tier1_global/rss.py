@@ -1,10 +1,12 @@
 """RSS 2.0 / Atom / JSON Feed reader (defusedxml: no DTDs, entities or external references)."""
 
+import asyncio
+
 import defusedxml.ElementTree as ET  # untrusted feeds: no entity expansion, no DTDs
-import orjson
 
 from agent_wire.channels.base import Channel, WireUnsupported, html_text, listing, ts
 from agent_wire.engine.http_pool import Fetched
+from agent_wire.firewall.outbound_privacy import loads
 from agent_wire.models import WireDocument
 
 MAX_ITEMS = 50
@@ -37,19 +39,22 @@ def _text(el, *names) -> str:
 def parse_feed(content: bytes) -> tuple[str, list[dict]]:
     if content.lstrip().startswith(b"{"):
         try:
-            data = orjson.loads(content)
-        except orjson.JSONDecodeError as e:
+            data = loads(content)
+        except ValueError as e:
             raise NotAFeed("not a feed (bad JSON)") from e
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+            raise NotAFeed("not a feed (JSON without items)")
         items = [
             {
                 "title": it.get("title") or (it.get("content_text") or "")[:80],
                 "url": it.get("url") or it.get("external_url") or it.get("id"),
                 "date": ts(it.get("date_published")),
-                "summary": it.get("summary") or it.get("content_text") or html_text(it.get("content_html", "")),
+                "summary": it.get("summary") or it.get("content_text") or html_text(it.get("content_html") or ""),
             }
-            for it in data.get("items", [])[:MAX_ITEMS]  # slice first: html_text is the slow part
+            for it in data["items"][:MAX_ITEMS]  # slice first: html_text is the slow part
+            if isinstance(it, dict)
         ]  # fmt: skip
-        return data.get("title", ""), items
+        return data.get("title") or "", items
 
     try:
         root = ET.fromstring(content)
@@ -110,12 +115,13 @@ class RssChannel(Channel):
     async def read(self, url, *, query=None, section=None, include_comments=True):
         f = await self.fetch(url, browser=False)
         try:
-            return self.document(f, url)
+            return await asyncio.to_thread(self.document, f, url)
         except NotAFeed:  # a /feed-looking URL that serves a page: read it as one
             return await self.ctx.channel("web").read(url, query=query, section=section)
 
     async def feed(self, target, *, sort="hot", limit=10):
-        return self.document(await self.fetch(target, browser=False), target, limit)
+        f = await self.fetch(target, browser=False)
+        return await asyncio.to_thread(self.document, f, target, limit)
 
 
 CHANNEL = RssChannel

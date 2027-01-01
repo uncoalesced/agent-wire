@@ -1,4 +1,5 @@
-import orjson
+import json
+
 import pytest
 from conftest import FakePool, FakeWaterfall, fetched
 
@@ -33,7 +34,7 @@ def ctx_with(routes=None, pool_routes=None, vault=None):
 
 
 def test_every_registered_channel_loads():
-    assert len(MODULES) == 31
+    assert len(MODULES) == 32
     for name in MODULES:
         assert channel_class(name).name == name
 
@@ -100,7 +101,7 @@ def test_arxiv_read_survives_broken_export_api(run, export):
     ctx = ctx_with({"export.arxiv.org/api/query": export,
                     "arxiv.org/html/1706.03762": fetched(_PAPER)})  # fmt: skip
     doc = run(ctx.channel("arxiv").read("https://arxiv.org/abs/1706.03762"))
-    assert "Transformers use attention." in doc.body and doc.title == "1706.03762"
+    assert "Transformers use attention." in doc.body and doc.title == "Attention"
 
 
 def test_arxiv_semantic_scholar_id_keeps_v_in_old_style_ids(run):
@@ -213,9 +214,10 @@ def test_yahoo_crumb_is_shared_and_refreshed_once_on_401(run):
 
 
 @pytest.mark.parametrize("url", ["https://finance.yahoo.com/", "https://finance.yahoo.com/quote"])
-def test_markets_url_without_symbol_is_unsupported_not_indexerror(run, url):
-    with pytest.raises(WireUnsupported):
-        run(ctx_with().channel("markets").read(url))
+def test_markets_url_without_symbol_is_read_as_a_page(run, url):
+    page = "<html><body><article><p>" + "Stocks rose today. " * 20 + "</p></article></body></html>"
+    doc = run(ctx_with({"finance.yahoo.com": page}).channel("markets").read(url))
+    assert doc.channel == "web" and "Stocks rose" in doc.body
 
 
 def test_coingecko_historical_data_url_uses_the_coin_id(run):
@@ -250,7 +252,7 @@ def test_linkedin_public_post_and_login_wall():
           "author": {"name": "Ann"}, "comment": [{"text": "congrats", "author": {"name": "Bob"}}],
           "interactionStatistic": [{"interactionType": "http://schema.org/LikeAction", "userInteractionCount": 42}]}  # fmt: skip
     page = linkedin.parse_public_page(
-        f'<script type="application/ld+json">{orjson.dumps(ld).decode()}</script>'
+        f'<script type="application/ld+json">{json.dumps(ld)}</script>'
     )
     assert page["author_handle"] == "Ann" and page["comments"][0].body == "congrats"
     assert page["metadata"]["LikeAction"] == 42
@@ -523,7 +525,7 @@ def test_zhihu_read_honours_include_comments(run):
     state = {"initialState": {"entities": {
         "questions": {"1": {"title": "Q?", "detail": "<p>d</p>"}},
         "answers": {"10": {"id": 10, "content": "<p>A1</p>"}}}}}  # fmt: skip
-    page = f'<script id="js-initialData" type="text/json">{orjson.dumps(state).decode()}</script>'
+    page = f'<script id="js-initialData" type="text/json">{json.dumps(state)}</script>'
     ctx = ctx_with({"zhihu.com": page})
     doc = run(ctx.channel("zhihu").read("https://www.zhihu.com/question/1", include_comments=False))
     assert doc.title == "Q?" and doc.comments == []
@@ -558,9 +560,7 @@ def test_xiaoyuzhou_episode(run, monkeypatch):
     nd = {"props": {"pageProps": {"episode": {"title": "第1期", "shownotes": "<p>本期聊</p>", "duration": 3600,
                                               "enclosure": {"url": "https://media.xyzcdn.net/a.m4a"},
                                               "podcast": {"title": "播客"}}}}}  # fmt: skip
-    page = (
-        f'<script id="__NEXT_DATA__" type="application/json">{orjson.dumps(nd).decode()}</script>'
-    )
+    page = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(nd)}</script>'
     ctx = ctx_with({"xiaoyuzhoufm.com/episode": fetched(page)})
     doc = run(ctx.channel("xiaoyuzhou").read("https://www.xiaoyuzhoufm.com/episode/abc"))
     assert (

@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+from urllib.parse import unquote, urlsplit
 
 from agent_wire.channels.base import Channel, WireUnsupported, listing, ts
 from agent_wire.models import WireSearchHit
@@ -11,7 +12,7 @@ _SYMBOL = re.compile(r"^\$?([A-Za-z][A-Za-z0-9.\-]{0,11})$")
 
 
 def symbol_of(text: str) -> str:
-    m = _SYMBOL.match(text.strip().removeprefix("https://stocktwits.com/symbol/").strip("/"))
+    m = _SYMBOL.match(text.strip())
     if not m:
         raise WireUnsupported("stocktwits: give a ticker like $NVDA or BTC.X")
     return m[1].upper()
@@ -58,22 +59,25 @@ class StockTwitsChannel(Channel):
         if target.strip().lower() in ("trending", "hot"):
             data, f = await self.fetch_json(f"{API}/trending/symbols.json")
             items = [{"title": s.get("symbol"), "url": f"https://stocktwits.com/symbol/{s.get('symbol')}",
-                      "meta": [s.get("title"), f"{s.get('watchlist_count', 0):,} watchers"]}
+                      "meta": [s.get("title"), f"{s.get('watchlist_count') or 0:,} watchers"]}
                      for s in (data.get("symbols") or [])[:limit]]  # fmt: skip
             return self.doc(f, "https://stocktwits.com/sentiment", title="StockTwits · trending",
                             body=listing(items))  # fmt: skip
-        sym = symbol_of(target)
+        page = re.search(r"/symbol/([^/?#]+)", target)
+        sym = symbol_of(page[1] if page else target)
         data, f = await self._stream(sym)
         info = data.get("symbol") or {}
         items = [{"title": h.title, "url": h.url, "snippet": h.snippet,
                   "meta": [h.timestamp.isoformat(timespec="minutes") if h.timestamp else None]}
                  for h in message_hits(data)[:limit]]  # fmt: skip
-        head = f"{info.get('title') or sym} · {info.get('watchlist_count', 0):,} watchers · {sentiment(data)}"
+        head = f"{info.get('title') or sym} · {info.get('watchlist_count') or 0:,} watchers · {sentiment(data)}"
         return self.doc(f, f"https://stocktwits.com/symbol/{sym}", title=f"StockTwits · ${sym}",
                         body=f"{head}\n\n{listing(items)}", metadata={"sentiment": sentiment(data)})  # fmt: skip
 
     async def read(self, url, *, query=None, section=None, include_comments=True):
-        return await self.feed(url, limit=20)
+        if m := re.match(r"/symbol/([^/]+)/?$", urlsplit(url).path):
+            return await self.feed(unquote(m[1]), limit=20)
+        return await self.ctx.channel("web").read(url, query=query, section=section)
 
 
 CHANNEL = StockTwitsChannel

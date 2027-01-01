@@ -8,6 +8,7 @@ as request cookies; nothing here logs them.
 
 import asyncio
 import ctypes
+import json
 import os
 import shutil
 import sqlite3
@@ -17,7 +18,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import orjson
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from agent_wire.auth.browser_paths import find_cookie_stores
@@ -72,11 +72,11 @@ class CookieVault:
         if not self.path.exists():
             return {}
         blob = self.path.read_bytes()
-        return orjson.loads(AESGCM(self._key()).decrypt(blob[:12], blob[12:], None))
+        return json.loads(AESGCM(self._key()).decrypt(blob[:12], blob[12:], None))
 
     def _save(self, data: dict) -> None:
         nonce = os.urandom(12)
-        blob = nonce + AESGCM(self._key()).encrypt(nonce, orjson.dumps(data), None)
+        blob = nonce + AESGCM(self._key()).encrypt(nonce, json.dumps(data).encode(), None)
         self.home.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # private from byte one
@@ -153,28 +153,30 @@ class CookieVault:
         profile = self.home / "login-profile"
         reg = _reg(url)
         jar: dict[str, str] = {}
-        async with async_playwright() as p:
-            from agent_wire.engine.stealth_browser import browser_env
+        try:
+            async with async_playwright() as p:
+                from agent_wire.engine.stealth_browser import browser_env
 
-            ctx = await p.chromium.launch_persistent_context(
-                str(profile), headless=False, env=browser_env(self.home)
-            )
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-            await page.goto(url if "//" in url else f"https://{url}")
-            # Closing the window tears the whole context down, so cookies can't be read after
-            # it: keep a fresh snapshot while it's open and save the last one.
-            while not page.is_closed():
+                ctx = await p.chromium.launch_persistent_context(
+                    str(profile), headless=False, env=browser_env(self.home)
+                )
+                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                await page.goto(url if "//" in url else f"https://{url}")
+                # Closing the window tears the whole context down, so cookies can't be read after
+                # it: keep a fresh snapshot while it's open and save the last one.
+                while not page.is_closed():
+                    try:
+                        jar = {c["name"]: c["value"] for c in await ctx.cookies()
+                               if _domain_match(c["domain"], reg)}  # fmt: skip
+                    except Exception:  # noqa: BLE001 - TargetClosedError as the window goes away
+                        break
+                    await asyncio.sleep(LOGIN_POLL_S)
                 try:
-                    jar = {c["name"]: c["value"] for c in await ctx.cookies()
-                           if _domain_match(c["domain"], reg)}  # fmt: skip
-                except Exception:  # noqa: BLE001 - TargetClosedError as the window goes away
-                    break
-                await asyncio.sleep(LOGIN_POLL_S)
-            try:
-                await ctx.close()
-            except Exception:  # noqa: BLE001,S110 - already closed with the window
-                pass
-        shutil.rmtree(profile, ignore_errors=True)  # don't leave an unencrypted session on disk
+                    await ctx.close()
+                except Exception:  # noqa: BLE001,S110 - already closed with the window
+                    pass
+        finally:  # also when the login page fails to load: no unencrypted session stays on disk
+            shutil.rmtree(profile, ignore_errors=True)
         if jar:
             self.put(reg, jar)
         return len(jar)
@@ -182,14 +184,16 @@ class CookieVault:
 
 def browser_cookies(reg: str) -> dict[str, str]:
     for store in find_cookie_stores():
-        if store.kind == "firefox" and (jar := _firefox_cookies(store.path, reg)):
+        if jar := _firefox_cookies(store, reg):
             return jar
     if rookiepy is not None:
         try:
             rows = rookiepy.load(domains=[reg])
         except Exception:  # noqa: BLE001 - v20 app-bound keys, locked keychains: rookiepy raises bare errors
             rows = []
-        jar = {r["name"]: r["value"] for r in rows if r.get("value")}
+        # The reader matches by substring, so "x.com" also returns netflix.com.
+        jar = {r["name"]: r["value"] for r in rows
+               if r.get("value") and _domain_match(r.get("domain", ""), reg)}  # fmt: skip
         if jar:
             return jar
     return {}

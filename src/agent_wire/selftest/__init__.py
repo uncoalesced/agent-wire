@@ -79,6 +79,7 @@ def _run_one(check, home: Path) -> Result:
 
 
 def run_offline(only: str | None = None, home: Path | None = None) -> list[Result]:
+    from agent_wire.compression.bm25_slicer import OFFLINE_ENV, _encoding
     from agent_wire.selftest.checks import offline_checks
     from agent_wire.selftest.fakes import no_network
 
@@ -88,12 +89,14 @@ def run_offline(only: str | None = None, home: Path | None = None) -> list[Resul
     scratch = _scratch(home)
     attempts: list[str] = []
     results = []
+    quiet = {"WIRE_SHIELD_NOTIFY": "0", "WIRE_NO_GH_CLI": "1", OFFLINE_ENV: "1"}
+    _encoding.cache_clear()
     try:
-        with _Env({"WIRE_SHIELD_NOTIFY": "0", "WIRE_NO_GH_CLI": "1"}, ISOLATE_ENV), \
-                no_network(attempts):  # fmt: skip
+        with _Env(quiet, ISOLATE_ENV), no_network(attempts):
             for check in checks:
                 results.append(_run_one(check, scratch / f"{check.group}-{len(results)}"))
     finally:
+        _encoding.cache_clear()
         shutil.rmtree(scratch, ignore_errors=True)
     results.append(Result("isolation", "no network used",
                           "fail" if attempts else "ok",
@@ -121,6 +124,14 @@ def run_live(only: str | None = None, home: Path | None = None) -> list[Result]:
                     status, detail = "fail", f"{type(e).__name__}: {e}"[:300]
                 results.append(Result("live", name, status, detail,
                                       int((time.perf_counter() - t0) * 1000)))  # fmt: skip
+            if only in (None, "live", "tls"):
+                t0 = time.perf_counter()
+                try:
+                    status, detail = await live.key_exchange(wire)
+                except Exception as e:  # noqa: BLE001
+                    status, detail = "fail", f"{type(e).__name__}: {e}"[:300]
+                results.append(Result("live", "post-quantum key exchange", status, detail,
+                                      int((time.perf_counter() - t0) * 1000)))  # fmt: skip
             if only in (None, "live", "shield"):
                 t0 = time.perf_counter()
                 read, flagged, notes = await live.false_positives(wire)
@@ -143,7 +154,9 @@ def run_live(only: str | None = None, home: Path | None = None) -> list[Result]:
 
 
 def run(live: bool = False, only: str | None = None, home: Path | None = None) -> list[Result]:
-    results = [] if only == "live" else run_offline(only, home)
+    if only in ("live", "tls") and not live:
+        raise ValueError(f"--only {only} needs --live")
+    results = [] if only in ("live", "tls") else run_offline(only, home)
     if live:
         results += run_live(only, home)
     return results
