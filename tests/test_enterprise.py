@@ -211,7 +211,7 @@ def test_audit_lines_hold_no_urls_or_arguments(tmp_path):
     g.admit("wire_read", None, call)
     g.url_gate("https://x.com/p?secret=1")
     g.done("wire_read", None, call, "allowed", 5, 10)
-    text = g.audit.path.read_text()
+    text = g.audit.path.read_text().split('"sig"')[0]  # base64 may hold "/p" by chance
     assert "secret" not in text and "/p" not in text and '"hosts":["x.com"]' in text
 
 
