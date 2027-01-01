@@ -134,7 +134,17 @@ class Plan:
 
 def terms(text: str) -> list[str]:
     words = re.findall(r"\w[\w+#.\-]*", text.lower())  # unicode letters, not just a-z
-    return [w.strip(".-") for w in words if w not in _STOP and len(w) > 1]
+    words = [w.strip(".-") for w in words if w not in _STOP]
+    return [w for w in words if len(w) > 1] or words  # a topic can be just "C" or "R"
+
+
+def has_term(term: str, text: str) -> bool:
+    """`term` as a word of lowercase `text`: "ai" is not in "email". Long words also match as a
+    prefix; scripts without spaces match anywhere."""
+    if not term.isascii():
+        return term in text
+    end = "" if len(term) > 5 else r"(?:s|es|lang|\d[\w.]*)?(?!\w)"
+    return re.search(rf"(?<!\w){re.escape(term)}{end}", text) is not None
 
 
 def is_tech(topic: str) -> bool:
@@ -175,7 +185,8 @@ def make_plan(topic: str = "", *, days: int = 30, sources=None, mode: str = "aut
         raise ValueError(f"depth must be one of {', '.join(DEPTHS)}")
     days = max(1, min(int(days), 365))
     until = _as_of(as_of)
-    since = until - timedelta(days=days)
+    # The brief names the window by its first day, so that whole day is in it.
+    since = (until - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
     topic = (topic or "").strip()
     chosen = normalize_sources(sources)
 
