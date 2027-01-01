@@ -1,10 +1,10 @@
 """RSS 2.0 / Atom / JSON Feed reader (defusedxml: no DTDs, entities or external references)."""
 
 import defusedxml.ElementTree as ET  # untrusted feeds: no entity expansion, no DTDs
-import orjson
 
 from agent_wire.channels.base import Channel, WireUnsupported, html_text, listing, ts
 from agent_wire.engine.http_pool import Fetched
+from agent_wire.firewall.outbound_privacy import loads
 from agent_wire.models import WireDocument
 
 MAX_ITEMS = 50
@@ -37,8 +37,8 @@ def _text(el, *names) -> str:
 def parse_feed(content: bytes) -> tuple[str, list[dict]]:
     if content.lstrip().startswith(b"{"):
         try:
-            data = orjson.loads(content)
-        except orjson.JSONDecodeError as e:
+            data = loads(content)
+        except ValueError as e:
             raise NotAFeed("not a feed (bad JSON)") from e
         items = [
             {
