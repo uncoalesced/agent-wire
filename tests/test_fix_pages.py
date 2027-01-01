@@ -149,6 +149,20 @@ def test_error_lines_are_short_flat_and_clean():
     assert line.count("\n") < 5 and len(line) < 900 and "\u200b" not in line
 
 
+def test_only_marked_up_dates_are_used(monkeypatch):
+    from htmldate import extractors
+
+    def guess(*a, **k):
+        raise AssertionError("tried every language")
+
+    monkeypatch.setattr(extractors.EXTERNAL_PARSER, "get_date_data", guess)
+    text = "<p>" + "Some words about 7 things, in 3 parts. " * 30 + "</p>"
+    page = "<html><head>{}</head><body><article><h1>T</h1><p>vom 3ten im Lenz</p>{}</article></body></html>"
+    assert extract_article(page.format("", text))[1]["date"] is None
+    marked = '<meta property="article:published_time" content="2019-03-02T10:00:00Z">'
+    assert extract_article(page.format(marked, text))[1]["date"] == "2019-03-02"
+
+
 # ---- text that crashed a read ------------------------------------------------------------------
 
 
