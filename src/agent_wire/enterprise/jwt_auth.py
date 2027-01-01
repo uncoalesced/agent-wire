@@ -2,6 +2,8 @@
 
 Checks the signature against the issuer's JWKS (algorithm allow-list: no `none`, no HMAC, so a
 public key can never be replayed as a secret), then `iss`, `aud`, `exp` (required) and `nbf`.
+Post-quantum tokens signed with ML-DSA (RFC 9964, key type AKP) are accepted beside the classical ones;
+joserfc does not know them yet, so they are checked here.
 Scopes come from the `scope` (space separated) or `scp` (list) claim; a scope of `wire:*` or a tool
 name such as `wire_read` allows that tool. A token with no scope claim is not restricted by scope.
 
@@ -9,6 +11,7 @@ The JWKS is fetched inside the request that needs it, at most once a minute, and
 BearerAuth runs this on a worker thread, so a slow issuer delays new callers only.
 """
 
+import base64
 import json
 import threading
 import time
@@ -16,11 +19,20 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import mldsa
 from joserfc import jwt
 from joserfc.errors import JoseError
 from joserfc.jwk import KeySet
 
+from agent_wire.engine.http_pool import tls_options
+
 ALGORITHMS = ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA")
+ML_DSA = {
+    "ML-DSA-44": mldsa.MLDSA44PublicKey,
+    "ML-DSA-65": mldsa.MLDSA65PublicKey,
+    "ML-DSA-87": mldsa.MLDSA87PublicKey,
+}
 CACHE_S, REFRESH_GAP_S, MAX_JWKS_BYTES, MAX_TOKEN_CHARS = 300, 60, 1_000_000, 16_384
 
 
@@ -38,10 +50,39 @@ def _fetch_jwks(uri: str) -> dict:
         raise ValueError("the JWKS URI must be https")
     from curl_cffi import requests  # the issuer is the operator's choice, so a private one is fine
 
-    r = requests.get(uri, timeout=10, allow_redirects=False)
+    with requests.Session() as s:
+        s.curl_options = tls_options()
+        r = s.get(uri, timeout=10, allow_redirects=False)
     if r.status_code != 200 or len(r.content) > MAX_JWKS_BYTES:
         raise ValueError(f"the JWKS endpoint answered {r.status_code}")
     return json.loads(r.content)
+
+
+def _unb64(text: str) -> bytes:
+    if "=" in text:
+        raise ValueError("padded")
+    return base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
+
+
+def _ml_dsa_signed(presented: str, header: dict, keys: list[dict]) -> bool:
+    """Whether one of `keys` made the token's ML-DSA signature."""
+    if "crit" in header:  # an extension that must be understood, and none is
+        return False
+    signed, _, signature = presented.rpartition(".")
+    alg, kid = header["alg"], header.get("kid")
+    for k in keys:
+        if k.get("alg") != alg or k.get("use", "sig") != "sig":
+            continue
+        if kid is not None and k.get("kid", kid) != kid:
+            continue
+        try:
+            ML_DSA[alg].from_public_bytes(_unb64(k["pub"])).verify(
+                _unb64(signature), signed.encode("ascii")
+            )
+        except (InvalidSignature, ValueError, KeyError, TypeError):
+            continue
+        return True
+    return False
 
 
 class _Keys:
@@ -50,6 +91,7 @@ class _Keys:
             raise ValueError("give exactly one of a JWKS URI or a JWKS file")
         self.uri, self.file, self.clock = jwks_uri, jwks_file, clock
         self._set: KeySet | None = None
+        self.post_quantum: list[dict] = []
         self._at = self._tried = float("-inf")
         self._lock = threading.Lock()
 
@@ -65,8 +107,13 @@ class _Keys:
             try:
                 data = (json.loads(self.file.read_text(encoding="utf-8")) if self.file
                         else _fetch_jwks(self.uri))  # fmt: skip
-                self._set, self._at = KeySet.import_key_set(data), now
-            except (OSError, ValueError, JoseError):
+                akp = [k for k in data["keys"] if k.get("kty") == "AKP"]
+                rest = {**data, "keys": [k for k in data["keys"] if k.get("kty") != "AKP"]}
+                # joserfc refuses an empty set, which is what an all-ML-DSA issuer leaves it
+                classical = KeySet.import_key_set(rest) if rest["keys"] or not akp else KeySet([])
+                self._set, self.post_quantum = classical, akp
+                self._at = now
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, JoseError):
                 pass  # keep serving the last good set; with none, every token is refused
         return self._set
 
@@ -96,19 +143,31 @@ def jwt_authenticator(*, issuer: str, audience: str, jwks_uri: str | None = None
     def authenticate(presented: str) -> Principal | None:
         if presented.count(".") != 2 or len(presented) > MAX_TOKEN_CHARS:  # not a compact JWS
             return None
+        try:
+            header = json.loads(_unb64(presented.split(".")[0]))
+            ml_dsa = header["alg"] in ML_DSA
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return None
         for force in (False, True):  # a second pass picks up a rotated key
             keyset = keys.get(force)
             if keyset is None:
                 return None
             try:
-                token = jwt.decode(presented, keyset, algorithms=list(ALGORITHMS))
-            except (JoseError, ValueError, KeyError):
+                if ml_dsa:
+                    if not _ml_dsa_signed(presented, header, keys.post_quantum):
+                        continue
+                    claims = json.loads(_unb64(presented.split(".")[1]))
+                else:
+                    claims = jwt.decode(presented, keyset, algorithms=list(ALGORITHMS)).claims
+            except (JoseError, ValueError, KeyError, TypeError, RecursionError):
                 continue
-            try:
-                registry.validate(token.claims)
-            except (JoseError, ValueError):
+            if not isinstance(claims, dict):
                 return None
-            return Principal(str(token.claims["sub"]), _scopes(token.claims))
+            try:
+                registry.validate(claims)
+            except (JoseError, ValueError, TypeError):
+                return None
+            return Principal(str(claims["sub"]), _scopes(claims))
         return None
 
     return authenticate
