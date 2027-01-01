@@ -2,16 +2,15 @@
 
 import contextlib
 import ipaddress
+import json
 import socket
-
-import orjson
 
 from agent_wire.engine.http_pool import Fetched
 
 
 def fetched(body, url="https://example.com/", status=200, ctype=None, requested=None) -> Fetched:
     if isinstance(body, dict | list):
-        body, ctype = orjson.dumps(body), ctype or "application/json"
+        body, ctype = json.dumps(body).encode(), ctype or "application/json"
     elif isinstance(body, str):
         body = body.encode()
     return Fetched(url, status, {"content-type": ctype or "text/html; charset=utf-8"}, body,
