@@ -1,7 +1,6 @@
 """Render a ResearchResult as a cited Markdown brief, JSON, or a standalone HTML page."""
 
 import html
-import json
 import re
 from datetime import UTC, datetime
 
@@ -191,10 +190,6 @@ def to_dict(r: ResearchResult) -> dict:
                       "items": [item(i) for i in c.items]}
                      for idx, c in enumerate(r.clusters)],
     }  # fmt: skip
-
-
-def to_json(r: ResearchResult) -> str:
-    return json.dumps(to_dict(r), ensure_ascii=False, indent=2)
 
 
 PAGE_CSS = """

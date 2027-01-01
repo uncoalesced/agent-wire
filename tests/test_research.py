@@ -208,7 +208,7 @@ def test_research_topic_end_to_end(tmp_path):
     md = briefmod.to_markdown(r)
     assert "## Top stories" in md and "agent web access · last 30 days" in md
     assert "(The Verge)" not in md  # outlet suffix stripped from Techmeme titles
-    data = json.loads(briefmod.to_json(r))
+    data = briefmod.to_dict(r)
     assert data["mode"] == "topic" and data["clusters"][0]["items"][0]["timestamp"]
     run(w.close())
 
