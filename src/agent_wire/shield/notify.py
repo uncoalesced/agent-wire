@@ -10,6 +10,7 @@ no page text at all, only what agent-wire did and where: `wire alerts show <id>`
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from agent_wire.shield.events import T2, TIER_NAMES, Alert, host_of, sanitize
 
 NOTIFY_ENV = "WIRE_SHIELD_NOTIFY"  # "0" turns desktop notifications off
 HOST_COOLDOWN_S = 60.0
+_HOST = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+|\[?[0-9a-f:.]+\]?|localhost", re.IGNORECASE)
 MAX_PER_MINUTE = 5
 
 _WIN_SCRIPT = (
@@ -41,7 +43,8 @@ _MAC_SCRIPT = (
 
 def describe(a: Alert) -> str:
     """One trusted line about an alert. No page text: only what agent-wire did and where."""
-    where = host_of(a.url) or a.channel or a.tool or "a page"
+    host = host_of(a.url) or ""  # a redirect target can hold a sentence instead of a host
+    where = (host if _HOST.fullmatch(host) else "") or a.channel or a.tool or "a page"
     return f"{a.technique} {a.action} on {where}"
 
 
