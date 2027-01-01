@@ -8,6 +8,7 @@ Python (that keeps its CPU limit enforceable) and `Promise.all` fans calls out i
 import asyncio
 import json
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +31,10 @@ class Limits:
 
 
 DEFAULT_LIMITS = Limits()
+# shortcut: a script stuck inside one native call keeps its thread until that call returns, so the
+# number of live threads is capped; run scripts in a killable subprocess if this is ever reached.
+MAX_LIVE = 8
+_live = threading.BoundedSemaphore(MAX_LIVE)
 
 
 @dataclass(slots=True)
@@ -139,6 +144,9 @@ async def run(
     code: str, host: HostCall, names: tuple[str, ...], limits: Limits = DEFAULT_LIMITS
 ) -> Outcome:
     out = Outcome()
+    if not _live.acquire(blocking=False):
+        out.error = f"BusyError: {MAX_LIVE} scripts are already running; try again shortly"
+        return out
     # QuickJS is synchronous and not thread-safe: every touch of the context happens on this one
     # worker thread (so a busy loop blocks only the worker, not the server's event loop).
     loop = asyncio.get_running_loop()
@@ -233,5 +241,6 @@ async def run(
         pass
     finally:
         executor.submit(js.clear)  # frees the context on the thread that owns it
+        executor.submit(_live.release)  # runs only once the script has let go of the thread
         executor.shutdown(wait=False)
     return out
