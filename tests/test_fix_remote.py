@@ -424,6 +424,14 @@ def test_two_audit_writers_keep_one_chain(tmp_path):
     assert audit.verify(tmp_path / "audit.jsonl", a.public_key) == (30, None)
 
 
+def test_torn_audit_line_is_explained(tmp_path):
+    audit.AuditLog(tmp_path).append(tool="t")
+    with (tmp_path / "audit.jsonl").open("a") as f:
+        f.write('{"seq": 2, "to')
+    with pytest.raises(policy.PolicyError, match="incomplete"):
+        audit.AuditLog(tmp_path)
+
+
 @pytest.mark.parametrize("scope", [5, None, {"wire_read": 1}, [], True])
 def test_odd_scope_claims_allow_nothing(scope):
     assert _scopes({"scope": scope}) == frozenset()

@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from agent_wire.auth.cookie_vault import _protect, _unprotect
+from agent_wire.enterprise.policy import PolicyError
 
 if sys.platform == "win32":
     import msvcrt
@@ -112,7 +113,12 @@ class AuditLog:
                     last = line.rstrip("\n")
         if not last:
             return 0, GENESIS
-        return json.loads(last)["seq"], _digest(last)
+        try:
+            return json.loads(last)["seq"], _digest(last)
+        except (ValueError, KeyError, TypeError):  # cut short by a crash or a full disk
+            raise PolicyError(
+                f"{self.path}: the last line is incomplete; move the file aside to start a new log"
+            ) from None
 
     def append(self, **fields) -> dict:
         with self._lock, _file_lock(self.path.with_name("audit.lock")):
