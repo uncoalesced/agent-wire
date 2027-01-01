@@ -584,7 +584,9 @@ class Wire:
         """Check an answer's sources: [[UNSOURCED]] markers, dead links, quotes, provenance."""
         t0 = time.perf_counter()
         checks, claims, dropped = await self._cite_checks(text, check_quotes)
-        report, evidence = citations.render(checks, claims, dropped)
+        whole = "\n".join(text) if isinstance(text, list) else text
+        loose = citations.unlinked_quotes(whole) if check_quotes else 0
+        report, evidence = citations.render(checks, claims, dropped, loose)
         ms = int((time.perf_counter() - t0) * 1000)
         head = f"[WIRE | cite | {citations.summary(checks, claims)} | {ms}ms]\n{scrub(report)}"
         # Verdicts and advice are ours; only what the pages themselves say is untrusted.
