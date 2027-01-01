@@ -56,16 +56,21 @@ class StackOverflowChannel(Channel):
         if not m:
             return await self.ctx.channel("web").read(url, query=query, section=section)
         qid, site = m[1], site_for(parts.hostname or "stackoverflow.com")
-        q_data, f = await self.fetch_json(f"{API}/questions/{qid}?site={site}&filter=withbody")
+        asked = self.fetch_json(f"{API}/questions/{qid}?site={site}&filter=withbody")
+        a_data = {}
+        if include_comments:
+            answers = self.fetch_json(
+                f"{API}/questions/{qid}/answers?site={site}&filter=withbody&sort=votes&pagesize=20"
+            )
+            (q_data, f), (a_data, _) = await asyncio.gather(
+                asked, self.optional(answers, ({}, None))
+            )
+        else:
+            q_data, f = await asked
         if not q_data.get("items"):
             return await self.ctx.channel("web").read(url, query=query, section=section)
         q = q_data["items"][0]
-        comments = []
-        if include_comments:
-            a_data, _ = await self.fetch_json(
-                f"{API}/questions/{qid}/answers?site={site}&filter=withbody&sort=votes&pagesize=20"
-            )
-            comments = await asyncio.to_thread(_answers, a_data.get("items", []))
+        comments = await asyncio.to_thread(_answers, a_data.get("items") or [])
         body = await asyncio.to_thread(html_to_markdown, q.get("body") or "")
         return self.doc(
             f, url, title=html.unescape(q.get("title", "")), author_handle=_owner(q),
@@ -90,7 +95,7 @@ class StackOverflowChannel(Channel):
                         + f" · {', '.join(it.get('tags', [])[:5])}",
                 source="stackoverflow", rank_score=float(it.get("score") or 0),
                 timestamp=ts(it.get("creation_date")),
-                author=(it.get("owner") or {}).get("display_name"),
+                author=_owner(it),
                 engagement={"score": it.get("score") or 0, "comments": it.get("answer_count") or 0,
                             "views": it.get("view_count") or 0},
             )
