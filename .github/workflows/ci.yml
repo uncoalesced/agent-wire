@@ -2,8 +2,9 @@ name: ci
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
+  workflow_dispatch: # a branch without an open pull request can still be checked by hand
 
 permissions:
   contents: read
@@ -88,6 +89,10 @@ jobs:
               assert need in names, need
           print("ok", whl, len(names), "files")
           EOF
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel
+          path: dist/*.whl
 
   # Install the built wheel the way users do (no repo, no dev deps) and drive the real MCP server.
   smoke:
@@ -107,8 +112,10 @@ jobs:
         with:
           version: "0.11.31"
           python-version: ${{ matrix.python }}
-      - name: Build wheel
-        run: uv build --wheel
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel
+          path: dist/
       - name: CLI runs from the wheel
         shell: bash
         run: |
