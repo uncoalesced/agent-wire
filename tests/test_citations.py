@@ -62,7 +62,11 @@ class FakePool:
 
 def check(routes, url, quote=None, pool=None, check_quotes=True):
     waterfall = FakeWaterfall(routes)
-    result = run(Checker(waterfall, pool).check(Citation(url, quote), check_quotes=check_quotes))
+    result = run(
+        Checker(waterfall, pool).check(
+            Citation(url, [quote] if quote else []), check_quotes=check_quotes
+        )
+    )
     return result, waterfall
 
 
@@ -92,8 +96,8 @@ def test_extract_markdown_and_bare_links_dedup_and_quotes():
         "https://blog.example.com/a/b",
         "https://en.wikipedia.org/wiki/Rust_(programming_language)",
     ]
-    assert cites[0].quote == "shipped version 2.0 today with a new"
-    assert cites[1].quote is None
+    assert cites[0].quotes == ["shipped version 2.0 today with a new"]
+    assert cites[1].quotes == []
 
 
 def test_normalize_url_ignores_noise_but_keeps_real_query():
@@ -102,10 +106,12 @@ def test_normalize_url_ignores_noise_but_keeps_real_query():
     assert n("https://example.com/x?id=1") != n("https://example.com/x?id=2")
 
 
-def test_quote_found_exact_fuzzy_and_missing():
+def test_quote_found_exact_words_only():
     body = "The Rust team shipped version 2.0 today, with a new borrow checker and faster builds."
     assert citations.quote_found("shipped version 2.0 today with a new borrow checker", body)
-    assert citations.quote_found("the rust team shipped version 2 today with a new checker", body)
+    assert not citations.quote_found(
+        "the rust team shipped version 2 today with a new checker", body
+    )
     assert not citations.quote_found("Rust was abandoned by its maintainers last year", body)
 
 
@@ -184,7 +190,7 @@ def test_long_article_about_404_errors_is_not_soft_404():
 def test_quote_missing_and_quote_check_can_be_skipped():
     url = "https://example.com/rust"
     c, _ = check({"example.com": page(ARTICLE)}, url, quote="Rust is being discontinued now")
-    assert c.verdict == "QUOTE_MISSING" and c.quote
+    assert c.verdict == "QUOTE_MISSING" and c.missing
     c, _ = check({"example.com": page(ARTICLE)}, url, quote="Rust is being discontinued now",
                  check_quotes=False)  # fmt: skip
     assert c.verdict == "OK"

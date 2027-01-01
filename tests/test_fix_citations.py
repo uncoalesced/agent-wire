@@ -39,10 +39,10 @@ def test_exact_match_is_whole_word():
 def test_quote_belongs_to_the_nearest_link_only():
     text = 'See https://a.example/one and "the quick brown fox jumps over" https://b.example/two'
     one, two = citations.extract_citations(text)
-    assert one.quote is None and two.quote == "the quick brown fox jumps over"
+    assert one.quotes == [] and two.quotes == ["the quick brown fox jumps over"]
     text = 'Per [a](https://a.example/x) "the quick brown fox jumps over" then [b](https://b.example/y).'
     a, b = citations.extract_citations(text)
-    assert a.quote == "the quick brown fox jumps over" and b.quote is None
+    assert a.quotes == ["the quick brown fox jumps over"] and b.quotes == []
 
 
 # ---- non-HTML bodies -----------------------------------------------------------------------------
