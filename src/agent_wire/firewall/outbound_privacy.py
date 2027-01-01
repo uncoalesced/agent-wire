@@ -31,8 +31,8 @@ BLOCKED_PRIVATE_PATHS = (
 _BLOCKED_SEGMENTS = frozenset(p.lstrip("/") for p in BLOCKED_PRIVATE_PATHS)
 # Words that are private on one site and ordinary on others.
 _BLOCKED_ON_HOST = {
-    "reddit.com": frozenset({"message"}),
-    "linkedin.com": frozenset({"messaging"}),
+    "reddit.com": frozenset({"message", "prefs", "room"}),
+    "linkedin.com": frozenset({"messaging", "psettings", "mypreferences"}),
     "instagram.com": frozenset({"direct", "direct_v2", "accounts"}),
     "x.com": frozenset({"dm"}),
     "twitter.com": frozenset({"dm"}),
