@@ -3,6 +3,7 @@
 import html as htmllib
 import json
 import re
+from collections.abc import Awaitable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -62,6 +63,14 @@ class Channel:
         raise WireUnsupported(f"{self.name} has no account inspection")
 
     # ---- helpers -----------------------------------------------------------------------------
+    @staticmethod
+    async def optional(extra: Awaitable, default=None):
+        """An extra (comments, a transcript, ratios): its failure must not cost the main read."""
+        try:
+            return await extra
+        except Exception:  # noqa: BLE001 - whatever broke, the page itself is still good
+            return default
+
     async def fetch(self, url: str, **kw) -> Fetched:
         kw.setdefault("channel", self.name)
         return await self.ctx.waterfall.fetch(url, **kw)
