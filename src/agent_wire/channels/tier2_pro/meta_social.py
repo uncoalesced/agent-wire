@@ -1,7 +1,7 @@
 """Instagram and Facebook: public embeds / web-profile API / OpenGraph, cookie escalation if logged in."""
 
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser
 
@@ -42,7 +42,9 @@ def parse_og_social(html: str) -> dict:
 
 
 def parse_ig_profile(data: dict) -> dict:
-    u = data.get("data", {}).get("user") or {}
+    u = (data.get("data") or {}).get("user") or {}
+    if not u:
+        raise ValueError("instagram sent no profile")  # the caller reads the public page instead
     posts = [e["node"] for e in (u.get("edge_owner_to_timeline_media") or {}).get("edges", [])]
     lines = [u.get("biography") or ""]
     for p in posts[:12]:
@@ -87,7 +89,7 @@ class MetaSocialChannel(Channel):
             if user and user not in _IG_RESERVED:
                 try:
                     data, f = await self.fetch_json(
-                        f"https://www.instagram.com/api/v1/users/web_profile_info/?username={user}",
+                        f"https://www.instagram.com/api/v1/users/web_profile_info/?username={quote(unquote(user), safe='')}",
                         headers={"x-ig-app-id": IG_APP_ID}, channel="instagram",
                     )  # fmt: skip
                     return self.doc(f, url, **parse_ig_profile(data))
