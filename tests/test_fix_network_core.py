@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -359,7 +360,7 @@ class Pool:
             snap = {"closest": {"available": True, "timestamp": "20200101000000"}}
             return page(body=json.dumps({"archived_snapshots": snap}).encode(),
                         ctype="application/json", url=url)  # fmt: skip
-        if "web.archive.org" in url:
+        if urlsplit(url).hostname == "web.archive.org":
             return page(url=url)
         out = self.live()
         if isinstance(out, Exception):
@@ -406,7 +407,7 @@ def test_unreadable_vault_still_reads_public_pages(capsys):
 def test_refused_archive_keeps_the_live_answer():
     class NoArchive(Pool):
         async def get(self, url, **kw):
-            if "archive.org" in url:
+            if urlsplit(url).hostname in ("archive.org", "web.archive.org"):
                 raise WireBlockedError("blocked by policy")
             return await super().get(url, **kw)
 
