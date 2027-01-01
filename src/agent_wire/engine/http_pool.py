@@ -1,12 +1,14 @@
 """Persistent curl_cffi connection pool with browser TLS / HTTP2 fingerprints."""
 
 import asyncio
+import codecs
 import ipaddress
 import os
 import re
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from email.message import Message
 from http.cookiejar import CookieJar
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -31,6 +33,11 @@ MAX_BODY_ENV = "WIRE_MAX_BODY_MB"
 DEFAULT_MAX_BODY_MB = 20
 _AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
 _MEDIA_TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,99}")
+_CHARSET = re.compile(
+    r"utf-(?:8|16|32)(?:-sig|-[bl]e)?|ascii|iso8859-\d+|cp(?:125\d|866|874|932|949|950)|koi8-[ru]"
+    r"|mac-(?:roman|cyrillic)|(?:shift_ji|euc_ji)s(?:_2004|x0213)?|euc_(?:jp|kr)|iso2022_jp"
+    r"|gb2312|gbk|gb18030|big5(?:hkscs)?|tis-620|johab"
+)
 _SECOND_LEVEL = frozenset(
     {"co", "com", "org", "net", "ac", "gov", "edu", "or", "ne", "go", "gob", "gouv"}
 )
@@ -79,20 +86,21 @@ class Fetched:
 
     @property
     def content_type(self) -> str:
-        """`type/subtype`, or "" when none was sent. Error lines quote it outside the untrusted
-        block, so free text a server puts there is never passed on."""
+        """`type/subtype`, or "" when none was sent or it makes no sense: then the body decides."""
         sent = self.headers.get("content-type", "").split(";")[0].strip().lower()
-        return sent if not sent or _MEDIA_TYPE.fullmatch(sent) else "application/octet-stream"
+        m = _MEDIA_TYPE.match(sent)  # "text/html charset=utf-8" and "text/html, text/html" occur
+        return m[0] if m else ""
 
     @property
     def text(self) -> str:
         msg = Message()
         msg["content-type"] = self.headers.get("content-type", "")
-        charset = msg.get_param("charset") or "utf-8"
         try:
-            return self.content.decode(str(charset), errors="replace")
-        except LookupError:
-            return self.content.decode("utf-8", errors="replace")
+            charset = codecs.lookup(str(msg.get_param("charset") or "utf-8")).name
+        except (LookupError, ValueError):
+            charset = ""
+        # Python also knows codecs no browser does, and punycode takes seconds on a small page.
+        return self.content.decode(charset if _CHARSET.fullmatch(charset) else "utf-8", "replace")
 
     def json(self):
         return loads(self.content)
@@ -119,6 +127,18 @@ class _Warm:
         self.retired = False
 
 
+@dataclass
+class Scope:
+    """What the requests of one remote caller's tool call may share with each other: cookies, and
+    the channels that remember having them. Nobody else sees it."""
+
+    jars: dict[str | None, CookieJar] = field(default_factory=dict)
+    channels: dict = field(default_factory=dict)
+
+
+scope: ContextVar[Scope | None] = ContextVar("wire_scope", default=None)
+
+
 class HttpPool:
     """Warm sessions for anonymous traffic: one per fingerprint and host, sharing a cookie jar per
     fingerprint (sites that set a cookie on a first visit expect it on the next).
@@ -129,17 +149,34 @@ class HttpPool:
 
     def __init__(self, timeout: float = DEFAULT_TIMEOUT):
         self.timeout = timeout
-        self._sessions: dict[str | None, AsyncSession] = {}
+        self._sessions: dict[tuple, AsyncSession] = {}
         self._jars: dict[str | None, CookieJar] = {}
         self._warm: OrderedDict[tuple, _Warm] = OrderedDict()
 
     def _session(self, impersonate: str | None) -> AsyncSession:
-        if impersonate not in self._sessions:
-            self._sessions[impersonate] = _open(impersonate, self._jar(impersonate))
-        return self._sessions[impersonate]
+        jar = self._jar(impersonate)
+        if (key := (impersonate, id(jar))) not in self._sessions:
+            self._sessions[key] = _open(impersonate, jar)
+        return self._sessions[key]
 
     def _jar(self, impersonate: str | None) -> CookieJar:
-        return self._jars.setdefault(impersonate, CookieJar())
+        mine = scope.get()
+        return (self._jars if mine is None else mine.jars).setdefault(impersonate, CookieJar())
+
+    @asynccontextmanager
+    async def isolated(self):
+        """Run one tool call with its own cookies and connections, and drop them afterwards."""
+        mine = Scope()
+        token = scope.set(mine)
+        try:
+            yield
+        finally:
+            scope.reset(token)
+            jars = {id(j) for j in mine.jars.values()}
+            for key in [k for k in self._sessions if k[1] in jars]:
+                await self._sessions.pop(key).close()
+            for key in [k for k in self._warm if k[1] in jars]:
+                await self._retire(self._warm.pop(key))
 
     async def close(self) -> None:
         for s in (*self._sessions.values(), *(w.session for w in self._warm.values())):
@@ -155,16 +192,18 @@ class HttpPool:
             yield self._session(impersonate)
             return
         host, port, addresses = pin.split(":", 2)
-        ips, key = frozenset(addresses.split(",")), (impersonate, host, port)
-        warm = self._warm.get(key)
+        jar = self._jar(impersonate)
+        ips, key = frozenset(addresses.split(",")), (impersonate, id(jar), host, port)
+        warm, stale = self._warm.get(key), []
         if warm is None or not warm.ips & ips:
-            if warm is not None:
-                await self._retire(key)
-            warm = self._warm[key] = _Warm(_open(impersonate, self._jar(impersonate), pin), ips)
+            stale += [warm] if warm else []
+            warm = self._warm[key] = _Warm(_open(impersonate, jar, pin), ips)
         self._warm.move_to_end(key)
-        warm.busy += 1
+        while len(self._warm) > MAX_WARM_HOSTS:
+            stale.append(self._warm.popitem(last=False)[1])
+        warm.busy += 1  # all of the above without an await, so two requests can't open two
         try:
-            for old in list(self._warm)[: max(len(self._warm) - MAX_WARM_HOSTS, 0)]:
+            for old in stale:
                 await self._retire(old)
             yield warm.session
         finally:
@@ -172,11 +211,11 @@ class HttpPool:
             if warm.retired and not warm.busy:
                 await warm.session.close()
 
-    async def _retire(self, key: tuple) -> None:
-        if (warm := self._warm.pop(key, None)) is not None:
-            warm.retired = True
-            if not warm.busy:
-                await warm.session.close()
+    @staticmethod
+    async def _retire(warm: _Warm) -> None:
+        warm.retired = True
+        if not warm.busy:
+            await warm.session.close()
 
     async def get(
         self,
@@ -282,7 +321,7 @@ async def _follow(lease, impersonate, method, url, kwargs, *, cookies, clearance
     site = registrable_domain(urlsplit(url).hostname)
     current = url
     for hop in range(hops + 1):
-        if not allow_private and (cookies or _has_auth(kwargs["headers"])):
+        if not allow_private and (cookies or clearance or _has_auth(kwargs["headers"])):
             current = _secured(current)
         pin = None if allow_private else await check_resolved(current)
         current = ascii_url(current)
