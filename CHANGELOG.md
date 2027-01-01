@@ -54,6 +54,7 @@ A full audit of the code, and the fixes for what it found. Several affect securi
 - Independent requests go out together: a question and its answers, a video and its comments, a quote and its news, and the deep reads, link checks and library lookup in research.
 - Commands that don't start a server no longer load the server library, and the article extractor loads on first use.
 - Clustering in research reads the numbers in each title once.
+- Web pages without a marked-up date are read seconds faster the first time: the date is no longer guessed by trying about 200 languages.
 - Parsing large pages no longer holds up other calls.
 
 ## 0.2.5 (2026-11-15)
