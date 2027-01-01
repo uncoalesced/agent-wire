@@ -155,7 +155,7 @@ def test_only_marked_up_dates_are_used(monkeypatch):
     def guess(*a, **k):
         raise AssertionError("tried every language")
 
-    monkeypatch.setattr(extractors.EXTERNAL_PARSER, "get_date_data", guess)
+    monkeypatch.setattr(extractors, "_external_date", guess)
     text = "<p>" + "Some words about 7 things, in 3 parts. " * 30 + "</p>"
     page = "<html><head>{}</head><body><article><h1>T</h1><p>vom 3ten im Lenz</p>{}</article></body></html>"
     assert extract_article(page.format("", text))[1]["date"] is None
