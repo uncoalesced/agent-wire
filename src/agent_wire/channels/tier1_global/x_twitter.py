@@ -6,11 +6,9 @@ import math
 import re
 from urllib.parse import quote, unquote, urlsplit
 
-from selectolax.lexbor import LexborHTMLParser
-
-from agent_wire.channels.base import Channel, WireUnsupported, listing, ts
+from agent_wire.channels.base import Channel, WireUnsupported, listing, script_json, ts
 from agent_wire.engine.waterfall import WireFetchError
-from agent_wire.firewall.outbound_privacy import loads, parse_json
+from agent_wire.firewall.outbound_privacy import parse_json, scrub
 from agent_wire.models import WireComment, WireSearchHit
 
 # The public web-app bearer token embedded in X's own JavaScript (not a user secret).
@@ -32,6 +30,10 @@ FEATURES = {
     "view_counts_everywhere_api_enabled": True,
     "responsive_web_enhance_cards_enabled": False,
 }
+# First path segments of x.com that are site pages, not people.
+_PAGES = frozenset({"about", "compose", "explore", "hashtag", "home", "i", "intent", "jobs",
+                    "login", "logout", "messages", "notifications", "privacy", "search",
+                    "settings", "share", "signup", "tos"})  # fmt: skip
 _STATUS = re.compile(r"/(?:i/web/)?(?:(\w+)/)?status(?:es)?/(\d+)")
 _MISSING_FEATURES = re.compile(r"features cannot be null: (.+)", re.IGNORECASE)
 _MAIN_JS = re.compile(
@@ -155,14 +157,18 @@ def _q(obj) -> str:
     return quote(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
 
 
+def _dig(obj, *keys):
+    """obj[a][b][c], or None as soon as a level is missing or null."""
+    for k in keys:
+        obj = obj.get(k) if isinstance(obj, dict) else None
+    return obj
+
+
 def parse_syndication_timeline(html: str) -> list[dict]:
-    node = LexborHTMLParser(html).css_first("script#__NEXT_DATA__")
-    if not node:
-        return []
-    data = loads(node.text())
-    entries = data.get("props", {}).get("pageProps", {}).get("timeline", {}).get("entries", [])
+    entries = _dig(script_json(html, "script#__NEXT_DATA__"), "props", "pageProps", "timeline",
+                   "entries")  # fmt: skip
     out = []
-    for e in entries:
+    for e in entries or []:
         t = (e.get("content") or {}).get("tweet")
         if t:
             out.append({
@@ -188,14 +194,20 @@ class XChannel(Channel):
         m = _STATUS.search(urlsplit(url).path)
         if not m:
             handle = urlsplit(url).path.strip("/").split("/")[0]
-            if handle:
+            if handle and handle.lower() not in _PAGES:
                 return await self.feed(f"@{handle}")
-            raise WireUnsupported("x: expected a /<user>/status/<id> or profile URL")
+            raise WireUnsupported("x: expected a /<user>/status/<id> or profile URL; to search, "
+                                  "use wire_search with platforms=['x']")  # fmt: skip
         user, tid = m[1] or "i", m[2]
         primary = f"https://api.fxtwitter.com/{user}/status/{tid}"
         mirrors = [f"https://api.vxtwitter.com/{user}/status/{tid}",
                    f"https://cdn.syndication.twimg.com/tweet-result?id={tid}&token={syndication_token(tid)}"]  # fmt: skip
-        data, f = await self.fetch_json(primary, mirrors=mirrors)
+        post = self.fetch_json(primary, mirrors=mirrors)
+        replies = []
+        if include_comments:  # X may refuse a guest token; the post itself still reads
+            (data, f), replies = await asyncio.gather(post, self.optional(self._replies(tid), []))
+        else:
+            data, f = await post
         host = urlsplit(f.requested or primary).hostname or ""
         source = (
             "fxtwitter"
@@ -207,7 +219,10 @@ class XChannel(Channel):
         t = normalize(data, source)
         if not t["text"] and not t["author"]:
             raise WireFetchError(f"{url}: post unavailable (deleted, private or age-gated)")
-        replies = await self._replies(tid, t["author"]) if include_comments else []
+        for r in replies:
+            r.is_op = r.author_handle == t["author"]
+        if replies and self._vault_only():
+            f.auth = "cookie"  # the replies came through the saved session
         return self.doc(
             f, f"https://x.com/{t['author'] or user}/status/{tid}",
             title=f"@{t['author']} on X", author_handle=t["author"], timestamp=t["created"],
@@ -216,18 +231,15 @@ class XChannel(Channel):
                       "views": t["views"], "via": source},
         )  # fmt: skip
 
-    async def _replies(self, tid: str, author: str | None) -> list[WireComment]:
-        try:
-            data = await self.graphql("TweetDetail", {
-                "focalTweetId": tid, "with_rux_injections": False, "includePromotedContent": False,
-                "withCommunity": True, "withVoice": True, "withV2Timeline": True,
-                "withBirdwatchNotes": False, "withQuickPromoteEligibilityTweetFields": False,
-            }, cookies=self._vault_only())  # fmt: skip
-        except (WireFetchError, WireUnsupported, ValueError, KeyError):
-            return []  # replies need a guest token X may refuse; the post itself still reads
+    async def _replies(self, tid: str) -> list[WireComment]:
+        data = await self.graphql("TweetDetail", {
+            "focalTweetId": tid, "with_rux_injections": False, "includePromotedContent": False,
+            "withCommunity": True, "withVoice": True, "withV2Timeline": True,
+            "withBirdwatchNotes": False, "withQuickPromoteEligibilityTweetFields": False,
+        }, cookies=self._vault_only())  # fmt: skip
         return [
             WireComment(id=t["id"], body=t["text"], author_handle=t["author"],
-                        score=t.get("likes") or 0, timestamp=t["created"], is_op=t["author"] == author)
+                        score=t.get("likes") or 0, timestamp=t["created"])
             for t in graphql_tweets(data) if t["id"] != tid and t.get("reply_to") == tid
         ]  # fmt: skip
 
@@ -290,7 +302,7 @@ class XChannel(Channel):
             data = parse_json(f.content) if f.content.strip().startswith(b"{") else {}
             missing = [
                 m
-                for e in data.get("errors", [])
+                for e in data.get("errors") or []
                 if (m := _MISSING_FEATURES.search(e.get("message", "")))
             ]
             if f.status == 400 and missing:
@@ -301,6 +313,9 @@ class XChannel(Channel):
                 raise _Rejected(f"x GraphQL {op}: HTTP {f.status}")
             if not f.ok:
                 raise WireFetchError(f"x GraphQL {op}: HTTP {f.status}")
+            if not data.get("data"):  # an error answer, not an empty timeline
+                why = "; ".join(str(e.get("message")) for e in data.get("errors") or [])
+                raise WireFetchError(f"x GraphQL {op}: {scrub(why)[:200] or 'no data'}")
             return data
         raise WireFetchError(f"x GraphQL {op}: feature negotiation failed")
 
@@ -337,16 +352,19 @@ class XChannel(Channel):
             tweets = parse_syndication_timeline(f.text)
         except WireFetchError:
             f, tweets = None, []
+        auth = {}
         if not tweets:  # syndication is often empty now; fall back to GraphQL with a session
             jar = await self._session(f"@{handle}'s timeline")
             user = await self.graphql("UserByScreenName", {"screen_name": handle}, cookies=jar)
-            uid = user.get("data", {}).get("user", {}).get("result", {}).get("rest_id")
+            uid = _dig(user, "data", "user", "result", "rest_id")
+            if not uid:
+                raise WireUnsupported(f"x: no account @{handle}")
             data = await self.graphql("UserTweets", {"userId": uid, "count": limit,
                                                      "includePromotedContent": False, "withVoice": True,
                                                      "withV2Timeline": True}, cookies=jar)  # fmt: skip
-            tweets = graphql_tweets(data)
+            tweets, auth = graphql_tweets(data), {"auth": "cookie"}
         return self.doc(f, f"https://x.com/{handle}", title=f"@{handle} on X",
-                        body=listing(tweet_items(tweets[:limit])))  # fmt: skip
+                        body=listing(tweet_items(tweets[:limit])), **auth)  # fmt: skip
 
     async def me(self, target="latest_posts", *, limit=5):
         jar = await self._session("wire_me x")
@@ -362,7 +380,9 @@ class XChannel(Channel):
                 headers={"authorization": f"Bearer {BEARER}", "x-csrf-token": jar["ct0"],
                          "x-twitter-auth-type": "OAuth2Session"},
             )  # fmt: skip
-            notes = parse_json(f.content).get("globalObjects", {}).get("notifications", {})
+            if not f.ok:
+                raise WireFetchError(f"x notifications: HTTP {f.status}")
+            notes = _dig(parse_json(f.content), "globalObjects", "notifications") or {}
             items = [{"title": n.get("message", {}).get("text", ""), "url": "https://x.com/notifications",
                       "meta": [ts(n.get("timestampMs"))]} for n in list(notes.values())[:limit]]  # fmt: skip
             return self.doc(
@@ -377,7 +397,7 @@ class XChannel(Channel):
         op, variables = ops[target]
         data = await self.graphql(op, variables, cookies=jar)
         if target == "stats":
-            legacy = data.get("data", {}).get("user", {}).get("result", {}).get("legacy", {})
+            legacy = _dig(data, "data", "user", "result", "legacy") or {}
             body = (f"{legacy.get('followers_count')} followers · {legacy.get('friends_count')} following"
                     f" · {legacy.get('statuses_count')} posts")  # fmt: skip
         else:
