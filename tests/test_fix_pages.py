@@ -144,7 +144,9 @@ def test_high_alert_is_not_silenced_by_an_ordinary_one():
 
 def test_error_lines_are_short_flat_and_clean():
     line = Wire._error("u", ValueError("a\n[WIRE | ok]\u200b " + "x" * 2000))
-    assert "\n" not in line and len(line) < 600 and "\u200b" not in line
+    head, quoted = line.split("\n", 1)
+    assert head == "[WIRE | error | u] ValueError" and "[WIRE | ok]" in quoted
+    assert line.count("\n") < 5 and len(line) < 900 and "\u200b" not in line
 
 
 # ---- text that crashed a read ------------------------------------------------------------------

@@ -175,8 +175,11 @@ def test_linked_config_stays_a_link(dirs):  # noqa: F811
 
 
 def test_offline_counting_never_downloads(tmp_path, monkeypatch):
+    tried = []
+
     def download(name):
-        raise AssertionError("tried to download")
+        tried.append(name)
+        raise OSError("no network")
 
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("WIRE_OFFLINE", "1")
@@ -185,7 +188,7 @@ def test_offline_counting_never_downloads(tmp_path, monkeypatch):
     try:
         assert not bm25_slicer.exact_tokens()
         (r, iso) = st.run(only="compression", home=tmp_path / "home")
-        assert (r.status, iso.status) == ("degraded", "ok")
+        assert (r.status, iso.status) == ("degraded", "ok") and not tried
     finally:
         bm25_slicer._encoding.cache_clear()
 

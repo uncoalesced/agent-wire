@@ -140,7 +140,7 @@ def test_research_brief_says_unreachable_not_dead(tmp_path):
     assert (
         "[article](https://wire.dev/post) ⚠ unreachable (HTTP 502; could not reach it, retry)" in md
     )
-    assert "wire.dev/post) ⚠ dead" not in md and "1 unreachable (retry)" in md
+    assert "wire.dev/post) ⚠ dead" not in md and "2 unreachable (retry)" in md
     run(w.close())
 
 

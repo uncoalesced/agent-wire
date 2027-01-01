@@ -157,9 +157,20 @@ def test_dead_link_without_archive_is_dead_with_replacement_hint():
     assert 'wire_search(query="old post example.com")' in out and "sub-agent" in out
 
 
-def test_unreachable_host_is_dead():
-    c, _ = check({}, "https://nope.invalid/x", pool=FakePool(archived=False))
-    assert c.verdict == "DEAD" and c.status is None and c.note == "unreachable"
+def no_host(url, kw):
+    from agent_wire.engine.errors import WireFetchError
+
+    raise WireFetchError(f"{url}: all waterfall stages failed (stage 1: WireDNSError)")
+
+
+def test_only_a_missing_host_is_dead_without_a_status():
+    url, pool = "https://nope.example/x", FakePool(archived=False)
+    c, _ = check({"nope.example": no_host}, url, pool=pool)
+    assert c.verdict == "DEAD" and c.status is None and c.note == "no such host"
+    c, _ = check({}, url, pool=pool)  # a reset or a TLS error
+    assert c.verdict == "UNREACHABLE"
+    c, _ = check({"nope.example": no_host}, url, pool=FakePool(limited=True, cdx_down=True))
+    assert c.verdict == "UNREACHABLE"  # the archive is out of reach too: it may be our network
 
 
 def test_bot_blocked_page_is_blocked_not_dead():

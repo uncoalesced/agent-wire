@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import fetched
-from test_citations import FakePool, check, gone, make_wire, page, run
+from test_citations import FakePool, check, gone, make_wire, no_host, page, run
 from test_research import hit, routes
 
 from agent_wire.channels.tier1_global.search import url_key
@@ -245,9 +245,9 @@ def test_soft_404(title, text, gone_):
 def test_internal_names_are_not_sent_to_the_archive():
     pool = FakePool()
     for host in ("wiki", "git.corp", "nas.local", "app.internal"):
-        c = check({}, f"https://{host}/secret-plan", pool=pool)[0]
-        assert c.verdict == "DEAD" and not pool.calls
-    check({}, "https://gone.example/x", pool=pool)
+        c = check({host: no_host}, f"https://{host}/secret-plan", pool=pool)[0]
+        assert c.verdict == "UNREACHABLE" and not pool.calls
+    check({"gone.example": no_host}, "https://gone.example/x", pool=pool)
     assert pool.calls
 
 
