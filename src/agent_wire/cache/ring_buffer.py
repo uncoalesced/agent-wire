@@ -13,6 +13,10 @@ MAX_ENTRIES = 64
 MAX_BYTES = 16 * 1024 * 1024
 
 
+def _bytes(text: str) -> bytes:
+    return text.encode("utf-8", "replace")  # page text can hold half an emoji
+
+
 @dataclass(slots=True)
 class Entry:
     timestamp: float
@@ -57,7 +61,7 @@ class RingBuffer:
     def put(
         self, key: str, text: str, comment_ids: Iterable[str] = (), body: str = ""
     ) -> Entry | None:
-        data = text.encode()
+        data = _bytes(text)
         payload = self._zc.compress(data)
         self._remove(key)
         if len(payload) > self.max_bytes:
@@ -68,7 +72,7 @@ class RingBuffer:
             hashlib.sha256(data).hexdigest(),
             frozenset(comment_ids),
             payload,
-            hashlib.sha256(body.encode()).hexdigest(),
+            hashlib.sha256(_bytes(body)).hexdigest(),
         )
         self._entries[key] = entry
         self.total_bytes += len(payload)
@@ -94,11 +98,11 @@ class RingBuffer:
             self.put(key, text, ids, body)
             return Delta("new")
         age = time.time() - prev.timestamp
-        if prev.sha256 == hashlib.sha256(text.encode()).hexdigest():
+        if prev.sha256 == hashlib.sha256(_bytes(text)).hexdigest():
             return Delta("unchanged", age)
         self.put(key, text, ids, body)
         new_ids = ids - prev.comment_ids
-        same_body = prev.body_sha == hashlib.sha256(body.encode()).hexdigest()
+        same_body = prev.body_sha == hashlib.sha256(_bytes(body)).hexdigest()
         return Delta("delta", age, new_ids) if new_ids and same_body else Delta("changed", age)
 
     def _remove(self, key: str) -> None:
