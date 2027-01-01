@@ -1,7 +1,9 @@
 """The 16 benchmark pages and the facts a good read of each should keep.
 
 Written on 2027-01-01 from the pages' own source (a plain fetch, or the site's own API where a plain
-fetch is refused), before any tool was scored, and not changed afterwards. Facts are spread from the
+fetch is refused), before any tool was scored, and not changed afterwards. The comments of the
+GitHub issue also came from the API: its HTML leaves four of the facts out, so a tool that reads
+only the HTML can keep six of the ten there. Facts are spread from the
 top of each page to the bottom. Each fact is one string, or a tuple of spellings of which any counts.
 `ask` is a question a reader might bring; `answer` holds the facts that answer it.
 
