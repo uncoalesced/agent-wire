@@ -49,7 +49,7 @@ PROBES: dict[str, tuple[str, str] | None] = {
 SESSION_CHANNELS = {"linkedin", "meta_social", "xiaohongshu", "zhihu", "xueqiu", "boss_zhipin",
                     "wechat", "douyin_tiktok", "x"}  # fmt: skip
 
-# The 16 pages behind the README's token benchmark (2026-11-04).
+# The 16 pages behind the README's token benchmark.
 BENCHMARK_PAGES = [
     "https://github.com/astral-sh/uv/issues/1495",
     "https://github.com/astral-sh/uv",
