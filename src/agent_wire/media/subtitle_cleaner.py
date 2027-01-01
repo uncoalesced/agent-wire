@@ -3,7 +3,7 @@
 import html
 import re
 
-import orjson
+from agent_wire.firewall.outbound_privacy import loads
 
 _TIME = r"(?:\d+:)?\d{1,2}:\d{2}[.,]\d{3}"
 _CUE = re.compile(rf"^({_TIME})\s*-->\s*({_TIME})")
@@ -28,7 +28,7 @@ def parse_captions(raw: str | bytes) -> list[tuple[float, str]]:
     text = text.lstrip("﻿").strip()
     if text.startswith("{"):
         segs = []
-        for ev in orjson.loads(text).get("events", []):
+        for ev in loads(text).get("events", []):
             line = "".join(s.get("utf8", "") for s in ev.get("segs") or [])
             if line.strip():
                 segs.append((ev.get("tStartMs", 0) / 1000, line))
