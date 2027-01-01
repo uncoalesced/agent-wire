@@ -35,6 +35,8 @@
 
 agent-wire is an MCP server that lets an AI agent read the live web and 32 platform channels from your own machine (most need no login; the table under "Where it works" lists the few that do). Pages come back as small, clean text instead of raw HTML, your logins stay out of the model's context, and the common cases need no API keys. It's free, MIT licensed, and nothing is hosted.
 
+**87% of the facts for 1.5% of the tokens.** Over 13 test pages, agent-wire kept 87% of the facts we looked for in about 1,600 tokens a page. A plain fetch kept 74% in about 107,000. [How we measured, and where it falls short](#token-efficiency).
+
 > [!NOTE]
 > It's young. If a site stops parsing, please open an issue with the URL.
 
@@ -46,9 +48,9 @@ People use it to ask what Reddit is saying about something today and get today's
 
 Ask an agent what people are saying about a library this week and you get an answer from training data that stopped months ago. Give it a fetch tool and it runs into four other problems.
 
-First, it gets blocked. In our own tests a plain fetch of Hacker News, Stack Overflow and Medium came back 419 or 403. Cloudflare sites answer with a "Just a moment..." page that no plain HTTP client can read. Reddit refuses anonymous JSON from many networks, including ours.
+First, it gets blocked. In our own tests a plain fetch of Stack Overflow, Medium and npm came back 403. Cloudflare sites answer with a "Just a moment..." page that no plain HTTP client can read. Reddit refuses anonymous JSON from many networks, including ours.
 
-Second, it reads far too much. One GitHub issue (uv #1495) is 197,594 tokens of HTML. A YouTube video page is about 533,000. The model pays for every one of those tokens and then has less room for the task.
+Second, it reads far too much. One GitHub issue (uv #1495) is about 149,000 tokens of HTML. A YouTube video page is about 506,000. The model pays for every one of those tokens and then has less room for the task.
 
 Third, it leaks. A tool that scrapes a logged-in page can hand your username, email and notifications to the model provider along with the content. Pages can also carry text a human never sees (`display:none` blocks, zero-width and Unicode tag characters) written to instruct your agent.
 
@@ -493,56 +495,74 @@ The full channel list:
 
 Tokens are the cost an agent feels first: money on an API plan, rate limits on a subscription, and context that is no longer free for the actual task. agent-wire saves them in three places, and costs some in a fourth. Below, what we measured is separated from what we didn't.
 
-### What a page costs
+### What a page costs, and what you get for it
 
-On 2026-11-04 we read 16 pages from India, three times each, every time cold with a fresh `WIRE_HOME`, on the `dev` branch after v0.2.3 (commit `e7077af`). Tokens are counted with tiktoken (`o200k_base`), and the agent-wire count includes its header line, since that reaches the model too. "Plain fetch" is one ordinary GET with a browser user agent. [Jina Reader](https://jina.ai/reader/) is the free `r.jina.ai` endpoint with no key, which is what Agent-Reach uses first for web reads.
+A small answer is only good if it still holds what you needed, so we score both. For 13 pages we wrote down 7 to 10 facts each (3 for the Bluesky profile) from the page's own source, before any tool ran: 111 facts in all. A tool keeps a fact if the words are in its output. No model does the judging.
 
-| Page | Plain fetch | Jina Reader | agent-wire | Saved vs plain |
+On 2027-01-01 we read 16 pages from India, five times each, every time cold with a fresh `WIRE_HOME`. Tokens are counted with tiktoken (`o200k_base`), and the agent-wire count includes its header line, since that reaches the model too. "Plain fetch" is one ordinary GET with a browser user agent. [Jina Reader](https://jina.ai/reader/) is the free `r.jina.ai` endpoint with no key. agent-wire 0.2.5 is the release on PyPI, 0.2.6 is this one.
+
+| | Facts kept | Tokens per read, mean | Facts per 1,000 tokens | Time per read, mean (median, p90) |
 |---|---|---|---|---|
-| GitHub issue (uv #1495) | 184,922 | failed (403) | 2,066 | 99% |
-| GitHub repo README (uv) | 152,386 | failed (403) | 3,003 | 98% |
-| YouTube video page | 630,615 | failed (bot check) | 3,031 | 99.5% |
-| Wikipedia (Model Context Protocol) | 80,494 | 8,326 | 1,868 | 98% |
-| dev.to/t/ai | 56,834 | 12,290 | 1,017 | 98% |
-| Cloudflare blog post | 105,755 | 2,369 | 2,051 | 98% |
-| MDN Fetch API | 41,251 | 1,355 | 633 | 98% |
-| Bluesky profile | 15,673 | 142 | 756 | 95% |
-| Hacker News thread | 32,712 | 16,656 | 1,933 | 94% |
-| docs.python.org asyncio | 6,941 | 883 | 584 | 92% |
-| arXiv abstract (Attention Is All You Need) | 12,961 | 772 | 3,031 | 77% |
-| Stack Overflow question | blocked (403) | 25,821 | 2,211 | |
-| Medium post | blocked (403) | failed (403) | 2,827 | |
-| Reddit r/Python | blocked | failed (blocked) | 2,395 | |
-| npm package page (react) | blocked (403) | failed (CAPTCHA) | 123 | |
-| Cloudflare challenge page (nowsecure.nl) | challenge page | 52 | 87 | |
+| Plain fetch | 74% | 107,292 | 0.08 | 0.63 s (0.53, 1.29) |
+| Jina Reader | 70% | 5,124 | 1.62 | 1.43 s (0.74, 2.95) |
+| agent-wire 0.2.5 | 85% | 1,601 | 4.51 | 1.25 s (1.08, 2.09) |
+| **agent-wire 0.2.6** | **87%** | **1,604** | **4.60** | **0.88 s (0.71, 1.62)** |
 
-- **Pages read:** agent-wire 16 of 16, Jina Reader 10 of 16, plain fetch 11 of 16.
-- **Saving vs plain fetch:** median 98% on the 11 pages a plain fetch could read. The arXiv abstract was the weakest at 77%, because agent-wire opens the full paper rather than the abstract page and fills its token budget from it.
-- **Against Jina Reader:** on the 10 pages both could read, agent-wire returned 14,171 tokens in total and Jina 68,666, so 79% fewer, and fewer on 7 of the 10. Jina was smaller on the arXiv abstract (it returns only the abstract page), the Bluesky profile (a thin cached snapshot) and the nowsecure.nl page. The comparison isn't like for like: agent-wire trims every read to a budget (3,000 tokens by default, ranked by relevance when you pass a `query`), and Jina returns the whole page. Long Hacker News and Stack Overflow threads are where that shows most.
-- **Speed:** a cold read took 0.76 seconds at the median over 48 reads, and 3.1 seconds at the 90th percentile. The slowest was the Cloudflare challenge page, which goes through the stage 4 browser: 6 to 16 seconds. Jina's median was 0.7 seconds on the pages it could read, with a few 15 to 16 second outliers.
-- **Search:** five searches that auto-read their top hits took 2.4 seconds at the median and returned about 2,500 tokens each.
+A page a tool can't read scores zero facts, and that is part of why agent-wire leads here. On the 9 pages all of them could read, the facts kept are close: agent-wire 96%, plain fetch 95%, Jina Reader 89%. The tokens are not: 1,698, 117,249 and 5,124 per read. Token and time figures leave out failed reads. Time covers all 16 pages, the other columns the 13 with facts.
+
+Median tokens per page, with the facts kept in brackets:
+
+| Page | Plain fetch | Jina Reader | agent-wire 0.2.6 | Saved vs plain |
+|---|---|---|---|---|
+| GitHub issue (uv #1495) | 148,724 (6 of 10) | 9,682 (6 of 10) | 1,900 (10 of 10) | 99% |
+| GitHub repo README (uv) | 148,787 (10 of 10) | 3,131 (10 of 10) | 2,992 (10 of 10) | 98% |
+| YouTube video page | 506,440 (9 of 9) | 14,284 (9 of 9) | 1,713 (8 of 9) | 99.7% |
+| Wikipedia (Model Context Protocol) | 82,855 (10 of 10) | 8,411 (10 of 10) | 1,873 (10 of 10) | 98% |
+| dev.to/t/ai | 57,936 | 13,143 | 954 | 98% |
+| Cloudflare blog post | 109,027 (10 of 10) | 4,062 (9 of 10) | 2,947 (9 of 10) | 97% |
+| MDN Fetch API | 41,334 (9 of 9) | 1,453 (8 of 9) | 633 (9 of 9) | 98% |
+| Bluesky profile | 17,680 (3 of 3) | failed (422) | 766 (1 of 3) | 96% |
+| Hacker News thread | 2,176 (7 of 7) | 938 (7 of 7) | 171 (7 of 7) | 92% |
+| docs.python.org asyncio | 6,959 (9 of 9) | 913 (8 of 9) | 583 (9 of 9) | 92% |
+| arXiv abstract (Attention Is All You Need) | 12,793 (9 of 9) | 791 (7 of 9) | 3,031 (8 of 9) | 76% |
+| Stack Overflow question | failed (403) | failed (403) | 1,888 (5 of 8) |  |
+| Medium post | failed (403) | failed (403) | 2,828 (9 of 10) |  |
+| Reddit r/Python | failed (bot check) | failed (403) | failed |  |
+| npm package page (react) | failed (403) | failed (403) | 124 (2 of 7) |  |
+| Cloudflare challenge page (nowsecure.nl) | site down (522) | site down (522) | failed |  |
+
+- **Pages read:** agent-wire 14 of 16, plain fetch 11 of 16, Jina Reader 10 of 16. The Cloudflare test page was down that day, so it says nothing about any of them.
+- **Saving vs plain fetch:** median 98% on the 11 pages both could read. The arXiv abstract is the weakest, because agent-wire opens the full paper and fills its token budget from it.
+- **Against Jina Reader:** the comparison isn't like for like. agent-wire trims every read to a budget (3,000 tokens by default) and Jina returns the whole page. Jina was smaller on the arXiv abstract.
+- **With a question:** give agent-wire the question and a 1,000-token budget, and the answer was in the output in 53 of 63 reads, for 775 tokens on average. That is as many as in its full reads, for half the tokens.
+- **Speed:** a plain fetch is still the fastest, since it does nothing with the page. Against 0.2.5, a cold read takes 29% less time on average, and it stays ahead when it goes first. Five docs pages of one site, read one after another in one session, took 2.2 seconds in all instead of 5.3 (mean of 3 sessions). Loading the server took 3.3 seconds instead of 7.3 (6 runs, on a PC that wasn't idle).
+- **Where agent-wire falls short:** Reddit failed every time, as it did for the other two: Reddit refuses us, and the archive agent-wire falls back to was returning errors. agent-wire also missed the bio on the Bluesky profile, the readme on npm, the video's length on YouTube and some of the long Stack Overflow answers.
+- **Quotas:** the test used up two free allowances, and those reads are left out for the tool concerned. Jina blocked our address after 56 reads (the other 24 are left out), and GitHub's API allows 60 anonymous requests an hour (4 full reads for 0.2.5, 2 for 0.2.6). You can hit GitHub's limit too; set `GITHUB_TOKEN` to raise it.
+- **One unfair page:** four of the ten GitHub issue facts are in comments that the page's HTML leaves out. agent-wire gets them from GitHub's API, and the other two can't.
+
+Web search was not timed again. The pages, facts, scripts and every raw result are in [`benchmarks/`](benchmarks/), so you can rerun it.
 
 ### What it costs to have it installed
 
-This is the part that doesn't flatter agent-wire, so here it is plainly. We counted what each tool puts into context before it does any work, using the `o200k_base` tokenizer. Claude's tokenizer counts differently, so read these as comparable to each other and not as an exact bill. The agent-wire rows were re-counted on 2026-11-04 from the server's live tool list, taking each tool's name, description and input schema, which is what an API client sends to the model. That method counts a little more than the one we used on 2026-10-29 (1,603 for the standard profile then); the tools themselves haven't changed since v0.2.3.
+This is the part that doesn't flatter agent-wire, so here it is plainly. We counted what each tool puts into context before it does any work, using the `o200k_base` tokenizer. Claude's tokenizer counts differently, so read these as comparable to each other and not as an exact bill. The agent-wire rows were re-counted on 2027-01-01 from the server's live tool list, taking each tool's name, description and input schema, which is what an API client sends to the model. Version 0.2.5 comes to 1,769 for the standard profile counted the same way, so 0.2.6 costs no more to have installed.
 
 | What loads | Tokens | When |
 |---|---|---|
-| agent-wire tool definitions, standard profile (8 tools) | 1,838, plus 150 for server instructions | every session |
-| agent-wire tool definitions, `--profile local` (7 tools) | 961 | every session |
-| agent-wire tool definitions, `--code-mode` (2 tools) | 500 | every session |
-| agent-wire tool definitions, `--profile local --code-mode` (2 tools) | 155 | every session |
-| agent-wire skill (`SKILL.md`) | 1,342 | when the skill triggers, depending on the client |
+| agent-wire tool definitions, standard profile (8 tools) | 1,765, plus 101 for server instructions | every session |
+| agent-wire tool definitions, `--profile local` (7 tools) | 959 | every session |
+| agent-wire tool definitions, `--code-mode` (2 tools) | 488 | every session |
+| agent-wire tool definitions, `--profile local --code-mode` (2 tools) | 153 | every session |
+| agent-wire skill (`SKILL.md`) | 1,349 | when the skill triggers, depending on the client |
 | [last30days](https://github.com/mvanhorn/last30days-skill) skill (`SKILL.md`, v3.31.0, counted 2026-10-29) | 7,029 | when the skill triggers |
 | [Agent-Reach](https://github.com/Panniantong/Agent-Reach) skill (`SKILL.md`, counted 2026-10-29) | 1,933 | when the skill triggers |
 
-An MCP server pays its tool definitions in every session, used or not. A skill costs roughly its one-paragraph description until it triggers. So on a day you never touch the web, agent-wire is the most expensive of the three to have installed. On a day you do, the order flips: its tool list, instructions and skill come to about 3,300 tokens, and last30days's skill alone is about 7,000. If the 1,838 bothers you, `--profile local` and `--code-mode` cut it to 961 and 500, and both together to 155.
+An MCP server pays its tool definitions in every session, used or not. A skill costs roughly its one-paragraph description until it triggers. So on a day you never touch the web, agent-wire is the most expensive of the three to have installed. On a day you do, the order flips: its tool list, instructions and skill come to about 3,200 tokens, and last30days's skill alone is about 7,000. If the 1,765 bothers you, `--profile local` and `--code-mode` cut it to 959 and 488, and both together to 153.
 
 The comparison isn't clean. last30days's `SKILL.md` also carries a setup wizard and formatting rules, and Agent-Reach's is largely Chinese text, so its count isn't directly comparable with an English file's.
 
 ### What a task costs
 
-Code Mode is where the biggest single saving is. The task: find the top four Hacker News threads on "rust async" and give each thread's three best comments. We count every token that enters the model's context: the tool arguments or the script, plus every tool result. The live run is from 2026-11-04 (three cold runs, same result each time); the offline one is the bundled benchmark (`pytest -s tests/test_codemode_bench.py`) on canned pages.
+Code Mode is where the biggest single saving is. The task: find the top four Hacker News threads on "rust async" and give each thread's three best comments. We count every token that enters the model's context: the tool arguments or the script, plus every tool result. The live run is from 2026-11-04 (three cold runs, same result each time); the offline one is the bundled benchmark (`pytest -s tests/test_codemode_bench.py`) on canned pages, run again on 2027-01-01 with the same result.
 
 | Route | Context tokens, live | Context tokens, offline | Round trips |
 |---|---|---|---|
