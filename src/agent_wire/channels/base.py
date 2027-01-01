@@ -14,7 +14,7 @@ from selectolax.lexbor import LexborHTMLParser
 from agent_wire.engine.http_pool import Fetched, HttpPool
 from agent_wire.engine.waterfall import Waterfall
 from agent_wire.firewall.inbound_shield import clean_html
-from agent_wire.firewall.outbound_privacy import parse_json
+from agent_wire.firewall.outbound_privacy import loads, parse_json
 from agent_wire.models import WireDocument, WireSearchHit
 
 
@@ -242,7 +242,7 @@ def json_ld(html: str) -> list[dict]:
     items = []
     for node in LexborHTMLParser(html).css('script[type="application/ld+json"]'):
         try:
-            data = json.loads(node.text())
+            data = loads(node.text())
         except ValueError:
             continue
         for d in data if isinstance(data, list) else [data]:
@@ -257,7 +257,7 @@ def script_json(html: str, selector: str):
     if not node:
         return None
     try:
-        return json.loads(node.text())
+        return loads(node.text())
     except ValueError:
         return None
 
@@ -272,5 +272,5 @@ def assigned_json(html: str, var: str, *, js_undefined: bool = False):
         text = re.sub(r"([:\[,]\s*)undefined(?=\s*[,}\]])", r"\1null", text)
     try:
         return _JSON.raw_decode(text)[0]
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
