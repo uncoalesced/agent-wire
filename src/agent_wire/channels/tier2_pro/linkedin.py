@@ -1,5 +1,6 @@
 """LinkedIn: public guest job pages and search; posts/profiles via public JSON-LD or a local session."""
 
+import asyncio
 import re
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -118,7 +119,7 @@ class LinkedInChannel(Channel):
     async def read(self, url, *, query=None, section=None, include_comments=True):
         if jid := job_id(url):
             f = await self.fetch(f"{GUEST}/jobPosting/{jid}", archive=False, anonymous=True)
-            job = parse_job(f.text)
+            job = await asyncio.to_thread(parse_job, f.text)
             if not job["title"]:
                 raise WireUnsupported(f"linkedin job {jid} not found or expired")
             return self.doc(f, f"https://www.linkedin.com/jobs/view/{jid}", title=job["title"],
@@ -135,7 +136,7 @@ class LinkedInChannel(Channel):
             )  # fmt: skip
             return self.doc(f, url, **parse_voyager_profile(parse_json(f.content)))
         f = await self.fetch(url, archive=False)
-        return self.doc(f, url, **parse_public_page(f.text))
+        return self.doc(f, url, **await asyncio.to_thread(parse_public_page, f.text))
 
     async def search(self, query, *, limit=5, sort="relevance"):
         f = await self.fetch(
