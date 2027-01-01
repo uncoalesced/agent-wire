@@ -8,6 +8,8 @@ hidden menu, a zero-width space) only bump counters, unless WIRE_SHIELD_VERBOSE=
 """
 
 import os
+import sqlite3
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -52,12 +54,16 @@ class Shield:
         finally:
             events.current.reset(token)
 
-    def finish(self, rec: Recorder) -> list[tuple[Alert, int]]:
+    def finish(self, rec: Recorder) -> list[tuple[Alert, int | None]]:
         """Persist and deliver; returns the raised (T1+) alerts with their ledger ids."""
         if not rec.alerts and not rec.counts:
             return []
         alerts = [*rec.alerts, *filter(None, [rec.more()])]
-        ids = self.ledger.add_many(alerts, dict(rec.counts))
+        try:
+            ids = self.ledger.add_many(alerts, dict(rec.counts))
+        except (sqlite3.Error, OSError) as e:  # still warn, and never lose the tool's result
+            print(f"agent-wire: alerts.db is unavailable ({type(e).__name__})", file=sys.stderr)
+            ids = [None] * len(alerts)
         raised = []
         for a, alert_id in zip(alerts, ids, strict=True):
             if a.tier >= T1:
@@ -66,10 +72,10 @@ class Shield:
         return raised
 
     @staticmethod
-    def header(raised: list[tuple[Alert, int]]) -> str:
+    def header(raised: list[tuple[Alert, int | None]]) -> str:
         """Trusted lines for above the untrusted block. Never contains page text."""
         lines = [f"[WIRE SHIELD | {TIER_NAMES[a.tier].upper()} | {describe(a)} | "
-                 f"wire alerts show {i}]" for a, i in raised[:HEADER_LINES]]  # fmt: skip
+                 + (f"wire alerts show {i}]" if i else "not saved]") for a, i in raised[:HEADER_LINES]]  # fmt: skip
         if len(raised) > HEADER_LINES:
             lines.append(f"[WIRE SHIELD | +{len(raised) - HEADER_LINES} more | wire alerts]")
         if any(a.action == FLAGGED for a, _ in raised):
