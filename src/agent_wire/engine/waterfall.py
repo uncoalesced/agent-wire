@@ -25,6 +25,10 @@ _SECRET_QUERY = re.compile(
     r"session|sid|code)=",
     re.IGNORECASE,
 )
+# A name only an internal network answers.
+_INTERNAL = re.compile(
+    r"^[^.:]+$|\.(?:local|internal|intranet|corp|lan|home|private|localdomain)\.?$", re.IGNORECASE
+)
 
 
 def _env_num(name: str, default: float) -> float:
@@ -35,12 +39,14 @@ def _env_num(name: str, default: float) -> float:
 
 
 class Waterfall:
-    def __init__(self, pool: HttpPool, ledger=None, vault=None, limiter=None, browser=None):
+    def __init__(self, pool: HttpPool, ledger=None, vault=None, limiter=None, browser=None,
+                 anonymous: bool = False):  # fmt: skip
         self.pool = pool
         self.ledger = ledger
         self.vault = vault
         self.limiter = limiter
         self.browser = browser
+        self.anonymous = anonymous  # remote mode: nothing the operator saved goes out
         self._browser_slots = asyncio.Semaphore(max(1, int(_env_num(BROWSER_SLOTS_ENV, 2))))
 
     async def fetch(self, url: str, **kw) -> Fetched:
@@ -70,6 +76,7 @@ class Waterfall:
     ) -> Fetched:
         if not allow_private:
             check_url(url)  # before any stage, so a blocked URL never reaches a mirror or archive
+        anonymous = anonymous or self.anonymous
         domain = registrable_domain(urlsplit(url).hostname)
         route = self.ledger.get_route(domain) if self.ledger else None
         # An archived copy is never a reason to skip the live site (0.2.5 remembered stage 3).
@@ -209,9 +216,17 @@ class Waterfall:
         self.ledger.set_winning_stage(domain, 2 if cf else stage, cf_clearance=cf, user_agent=ua)
 
 
+def archivable(url: str) -> bool:
+    """Whether the address itself may be shown to an archive: no secret in it, no password, not
+    a name from inside somebody's network."""
+    parts = urlsplit(url)
+    secret = _SECRET_QUERY.search(parts.query) or _SECRET_QUERY.search(parts.fragment)
+    return not (secret or "@" in parts.netloc or _INTERNAL.search(parts.hostname or ""))
+
+
 async def wayback_snapshot(pool: HttpPool, url: str) -> str | None:
     """Raw (`id_`) URL of the closest Wayback Machine snapshot, if any."""
-    if _SECRET_QUERY.search(urlsplit(url).query):
+    if not archivable(url):
         return None
     try:
         f = await pool.get(
