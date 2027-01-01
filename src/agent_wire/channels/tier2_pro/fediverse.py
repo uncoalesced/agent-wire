@@ -1,12 +1,23 @@
 """Bluesky (public AT Protocol AppView) and Mastodon (ActivityPub REST), zero auth."""
 
 import asyncio
+import re
 from urllib.parse import quote, urlsplit
 
-from agent_wire.channels.base import Channel, WireUnsupported, html_to_markdown, listing, ts
+from agent_wire.channels.base import (
+    MAX_COMMENTS,
+    Channel,
+    WireUnsupported,
+    html_to_markdown,
+    listing,
+    on_host,
+    ts,
+)
 from agent_wire.engine.waterfall import WireFetchError
 from agent_wire.models import WireComment, WireSearchHit
 
+MAX_DEPTH = 50  # a hostile instance can chain replies without end
+_INSTANCE = re.compile(r"[\w-]+(?:\.[\w-]+)+(?::\d+)?")
 BSKY = "https://api.bsky.app/xrpc"  # public.api.bsky.app 403s searchPosts for anonymous callers
 
 
@@ -46,10 +57,12 @@ def parse_bsky_thread(
 
 def parse_mastodon_context(descendants: list[dict], root_id: str, op: str) -> list[WireComment]:
     children: dict[str, list[dict]] = {}
-    for s in descendants:
+    for s in descendants[:MAX_COMMENTS]:
         children.setdefault(s.get("in_reply_to_id"), []).append(s)
 
     def build(parent: str, depth: int) -> list[WireComment]:
+        if depth > MAX_DEPTH:
+            return []
         return [WireComment(id=s["id"], body=html_to_markdown(s.get("content", "")),
                             author_handle=s.get("account", {}).get("acct"), score=s.get("favourites_count") or 0,
                             timestamp=ts(s.get("created_at")), depth=depth,
@@ -65,7 +78,7 @@ class FediverseChannel(Channel):
     async def read(self, url, *, query=None, section=None, include_comments=True):
         p = urlsplit(url)
         segs = [s for s in p.path.split("/") if s]
-        if (p.hostname or "").endswith("bsky.app"):
+        if on_host(url, "bsky.app"):
             if len(segs) >= 4 and segs[0] == "profile" and segs[2] == "post":
                 return await self._bsky_post(url, segs[1], segs[3])
             if len(segs) >= 2 and segs[0] == "profile":
@@ -84,7 +97,9 @@ class FediverseChannel(Channel):
     async def _did(self, actor: str) -> str:
         if actor.startswith("did:"):
             return actor
-        data, _ = await self.fetch_json(f"{BSKY}/com.atproto.identity.resolveHandle?handle={actor}")
+        data, _ = await self.fetch_json(
+            f"{BSKY}/com.atproto.identity.resolveHandle?handle={quote(actor, safe='')}"
+        )
         return data["did"]
 
     async def _bsky_post(self, url, actor, rkey):
@@ -108,14 +123,19 @@ class FediverseChannel(Channel):
         )  # fmt: skip
 
     async def _mastodon(self, url, base, status_id, include_comments):
-        status, f = await self.fetch_json(f"{base}/api/v1/statuses/{status_id}")
+        api = f"{base}/api/v1/statuses/{status_id}"
+        context = self.optional(self.fetch_json(f"{api}/context")) if include_comments else None
+        if context:
+            (status, f), context = await asyncio.gather(self.fetch_json(api), context)
+        else:
+            status, f = await self.fetch_json(api)
         op = status.get("account", {}).get("acct")
         comments = []
-        if include_comments:
-            ctx, _ = await self.fetch_json(f"{base}/api/v1/statuses/{status_id}/context")
-            comments = await asyncio.to_thread(
-                parse_mastodon_context, ctx.get("descendants", []), status_id, op
+        if context:
+            found = asyncio.to_thread(
+                parse_mastodon_context, context[0].get("descendants") or [], status_id, op
             )
+            comments = await self.optional(found, [])
         return self.doc(
             f, url, title=f"@{op} on {urlsplit(base).hostname}", author_handle=op,
             timestamp=ts(status.get("created_at")), score=status.get("favourites_count"),
@@ -131,11 +151,11 @@ class FediverseChannel(Channel):
         )
         return [_bsky_hit(p) for p in data.get("posts", [])]
 
-    async def mastodon_tag(self, tag: str, *, limit=10, instance="mastodon.social"):
+    async def mastodon_tag(self, tag: str, *, limit=10):
         """Public hashtag timeline (no auth on most instances)."""
         tag = "".join(ch for ch in tag if ch.isalnum() or ch == "_")
         data, _ = await self.fetch_json(
-            f"https://{instance}/api/v1/timelines/tag/{tag}?limit={limit}"
+            f"https://mastodon.social/api/v1/timelines/tag/{tag}?limit={limit}"
         )
         hits = []
         for s in data:
@@ -155,8 +175,12 @@ class FediverseChannel(Channel):
         t = target.strip().removeprefix("bsky:")
         if t.count("@") == 2 or (t.startswith("@") and "@" in t[1:]):  # @user@instance -> Mastodon
             user, instance = t.lstrip("@").split("@", 1)
+            if not _INSTANCE.fullmatch(instance):
+                raise WireUnsupported(f"mastodon: {instance!r} is not a server name")
             base = f"https://{instance}"
-            acct, f = await self.fetch_json(f"{base}/api/v1/accounts/lookup?acct={user}")
+            acct, f = await self.fetch_json(
+                f"{base}/api/v1/accounts/lookup?acct={quote(user, safe='')}"
+            )
             statuses, f = await self.fetch_json(
                 f"{base}/api/v1/accounts/{acct['id']}/statuses?limit={limit}&exclude_replies=true"
             )
@@ -167,7 +191,7 @@ class FediverseChannel(Channel):
             return self.doc(f, f"{base}/@{user}", title=f"@{user}@{instance}", body=listing(items))
         actor = t.lstrip("@")
         data, f = await self.fetch_json(
-            f"{BSKY}/app.bsky.feed.getAuthorFeed?actor={actor}&limit={limit}&filter=posts_no_replies"
+            f"{BSKY}/app.bsky.feed.getAuthorFeed?actor={quote(actor, safe='')}&limit={limit}&filter=posts_no_replies"
         )
         posts = [i["post"] for i in data.get("feed", [])]
         items = [{"title": p.get("record", {}).get("text", "")[:120], "url": _bsky_url(p),
