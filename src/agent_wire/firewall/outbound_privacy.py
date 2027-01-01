@@ -1,10 +1,9 @@
 """4-layer outbound privacy firewall: keeps the user's cookies, identity and PII away from the LLM."""
 
 import ipaddress
+import json
 import re
 from urllib.parse import unquote, urlsplit
-
-import orjson
 
 from agent_wire.shield import events as ev
 
@@ -87,8 +86,28 @@ def strip_sensitive_keys(obj):
     return obj
 
 
+_LONE_SURROGATE = re.compile(
+    r"\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\u[dD][c-fC-F][0-9a-fA-F]{2})"
+    r"|(?<!\\u[dD][89abAB][0-9a-fA-F]{2})\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+)
+
+
+def _no_constant(name: str):
+    raise ValueError(f"bad JSON: {name}")
+
+
+def loads(raw: bytes | str):
+    """json.loads for text a server sent: whatever is wrong with it is a ValueError, and half an
+    emoji becomes U+FFFD instead of a string that cannot be encoded later."""
+    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8-sig")
+    try:
+        return json.loads(_LONE_SURROGATE.sub(r"\\ufffd", text), parse_constant=_no_constant)
+    except RecursionError:
+        raise ValueError("bad JSON: nested too deeply") from None
+
+
 def parse_json(raw: bytes | str):
-    return strip_sensitive_keys(orjson.loads(raw))
+    return strip_sensitive_keys(loads(raw))
 
 
 # Layer 4: scrubber for reflected secrets, private IPs and (when authenticated) emails.
