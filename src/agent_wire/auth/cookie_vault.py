@@ -8,6 +8,7 @@ as request cookies; nothing here logs them.
 
 import asyncio
 import ctypes
+import json
 import os
 import shutil
 import sqlite3
@@ -17,7 +18,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import orjson
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from agent_wire.auth.browser_paths import find_cookie_stores
@@ -72,11 +72,11 @@ class CookieVault:
         if not self.path.exists():
             return {}
         blob = self.path.read_bytes()
-        return orjson.loads(AESGCM(self._key()).decrypt(blob[:12], blob[12:], None))
+        return json.loads(AESGCM(self._key()).decrypt(blob[:12], blob[12:], None))
 
     def _save(self, data: dict) -> None:
         nonce = os.urandom(12)
-        blob = nonce + AESGCM(self._key()).encrypt(nonce, orjson.dumps(data), None)
+        blob = nonce + AESGCM(self._key()).encrypt(nonce, json.dumps(data).encode(), None)
         self.home.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # private from byte one
