@@ -2,6 +2,13 @@
 false-positive rate on the 16 public pages from the README benchmark. Needs network; never run in CI.
 """
 
+import re
+
+from agent_wire.engine.http_pool import PQ_GROUP
+from agent_wire.engine.waterfall import IMPERSONATE_ROTATION
+
+TLS_ECHO = "https://www.cloudflare.com/cdn-cgi/trace"  # answers with the connection's own details
+
 # channel -> (op, argument). None: no stable public target to probe.
 PROBES: dict[str, tuple[str, str] | None] = {
     "web": ("read", "https://example.com/"),
@@ -79,7 +86,8 @@ async def probe(wire, name: str) -> tuple[str, str]:
         out = await wire.feed(name, arg, limit=3, max_tokens=600)
     head = out.split("\n", 1)[0]
     if head.startswith("[WIRE | error") or len(out) < 120:
-        reason = out.split("\n", 1)[-1].strip()[:160] or head
+        lines = [ln for ln in out.split("\n")[1:] if not ln.startswith("[")]
+        reason = " ".join(lines).strip()[:160] or head
         if name in SESSION_CHANNELS:
             return "skip", f"needs a session or the stealth browser: {reason}"
         return "fail", reason
@@ -89,6 +97,17 @@ async def probe(wire, name: str) -> tuple[str, str]:
         source = "Arctic Shift archive" if ARCTIC_NOTE in out else "reddit.com public JSON/RSS"
         return "ok", f"no key; answered by {source}"
     return "ok", head[:110]
+
+
+async def key_exchange(wire) -> tuple[str, str]:
+    """(status, detail): the TLS key exchange a server saw from each kind of connection we make."""
+    seen = {}
+    for kind in (None, *IMPERSONATE_ROTATION):
+        f = await wire.pool.get(TLS_ECHO, impersonate=kind)
+        m = re.search(r"^kex=(\S+)$", f.text, re.MULTILINE)
+        seen[kind or "plain"] = m[1] if m else "unknown"
+    detail = " · ".join(f"{kind}: {group}" for kind, group in seen.items())
+    return "ok" if set(seen.values()) == {PQ_GROUP} else "fail", detail
 
 
 async def false_positives(wire) -> tuple[int, int, list[str]]:

@@ -124,6 +124,14 @@ def run_live(only: str | None = None, home: Path | None = None) -> list[Result]:
                     status, detail = "fail", f"{type(e).__name__}: {e}"[:300]
                 results.append(Result("live", name, status, detail,
                                       int((time.perf_counter() - t0) * 1000)))  # fmt: skip
+            if only in (None, "live", "tls"):
+                t0 = time.perf_counter()
+                try:
+                    status, detail = await live.key_exchange(wire)
+                except Exception as e:  # noqa: BLE001
+                    status, detail = "fail", f"{type(e).__name__}: {e}"[:300]
+                results.append(Result("live", "post-quantum key exchange", status, detail,
+                                      int((time.perf_counter() - t0) * 1000)))  # fmt: skip
             if only in (None, "live", "shield"):
                 t0 = time.perf_counter()
                 read, flagged, notes = await live.false_positives(wire)
@@ -146,9 +154,9 @@ def run_live(only: str | None = None, home: Path | None = None) -> list[Result]:
 
 
 def run(live: bool = False, only: str | None = None, home: Path | None = None) -> list[Result]:
-    if only == "live" and not live:
-        raise ValueError("--only live needs --live")
-    results = [] if only == "live" else run_offline(only, home)
+    if only in ("live", "tls") and not live:
+        raise ValueError(f"--only {only} needs --live")
+    results = [] if only in ("live", "tls") else run_offline(only, home)
     if live:
         results += run_live(only, home)
     return results
