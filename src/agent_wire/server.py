@@ -17,7 +17,7 @@ from agent_wire.auth.rate_limiter import RateLimiter
 from agent_wire.cache.ring_buffer import RingBuffer
 from agent_wire.cache.sqlite_ledger import Ledger
 from agent_wire.channels import MODULES
-from agent_wire.channels.base import Context, listing
+from agent_wire.channels.base import Context, listing, missed
 from agent_wire.channels.tier1_global.search import fuse
 from agent_wire.codemode import api as codemode_api
 from agent_wire.compression.bm25_slicer import (
@@ -28,7 +28,7 @@ from agent_wire.compression.bm25_slicer import (
 )
 from agent_wire.compression.dam_formatter import envelope, format_comments, render_document
 from agent_wire.config import get_profile, init_wire_home
-from agent_wire.engine.http_pool import HttpPool, registrable_domain
+from agent_wire.engine.http_pool import HttpPool, registrable_domain, scope
 from agent_wire.engine.stealth_browser import StealthBrowser
 from agent_wire.engine.waterfall import Waterfall
 from agent_wire.enterprise.governor import PolicyDenied
@@ -97,6 +97,9 @@ def _shielded(tool: str):
 
         @wraps(fn)
         async def guarded(self, *args, **kwargs):
+            if self.remote and scope.get() is None:  # callers never share a site's cookies
+                async with self.pool.isolated():
+                    return await guarded(self, *args, **kwargs)
             with self.shield.watch(tool) as rec:
                 try:
                     out = await fn(self, *args, **kwargs)
@@ -157,7 +160,7 @@ class Wire:
         self.pool = HttpPool()
         self.browser = StealthBrowser(self.home)
         self.waterfall = Waterfall(self.pool, self.ledger, self.vault, RateLimiter(),
-                                   None if remote else self.browser)  # fmt: skip
+                                   None if remote else self.browser, anonymous=remote)  # fmt: skip
         self.ctx = Context(self.pool, self.waterfall, self.vault, self.ledger)
         self.buffer = RingBuffer()
         self.seen: set[str] = set()  # every link a tool returned this session, for wire_cite
@@ -331,18 +334,23 @@ class Wire:
 
     @staticmethod
     def _error(target: str, exc: Exception) -> str:
-        # Above any untrusted block, so a server's words in it are kept short and on one line.
+        # The message can quote a server (a redirect target, a field of its JSON): keep it quoted.
         text = scrub(" ".join(strip_invisible_unicode(str(exc)).split()))
         text = text if len(text) <= 500 else text[:500] + "…"
-        return f"[WIRE | error | {target}] {type(exc).__name__}: {text}"
+        head = f"[WIRE | error | {' '.join(target.split())}] {type(exc).__name__}"
+        return spotlight(head, text) if text else head
 
     async def _read_one(self, url: str, query, section, include_comments):
         t0 = time.perf_counter()
         shield_events.current_url.set(url)  # this task's events belong to this URL
         check_url(url)  # fails fast; every request hop is re-checked against DNS in HttpPool
-        name = route_url(url)
+        name, lost = route_url(url), []
+        missed.set(lost)
         doc = await self.ctx.channel(name).read(url, query=query, section=section,
                                                 include_comments=include_comments)  # fmt: skip
+        if lost:  # say so, or "no comments" reads as a fact about the page
+            note = {"could not be loaded": ", ".join(dict.fromkeys(lost))}
+            doc = doc.model_copy(update={"metadata": {**doc.metadata, **note}})
         return doc, int((time.perf_counter() - t0) * 1000)
 
     async def _read_many(self, urls, query, section, include_comments) -> list:
@@ -371,8 +379,10 @@ class Wire:
 
     async def _cite_checks(self, text, check_quotes):
         text = "\n".join(text) if isinstance(text, list) else text or ""
+        if len(text) > citations.MAX_TEXT:
+            raise ValueError(f"text longer than {citations.MAX_TEXT:,} characters; split it")
         claims = citations.find_canaries(text)
-        found = citations.extract_citations(text)
+        found = await asyncio.to_thread(citations.extract_citations, text)
         cites, dropped = found[: citations.MAX_CITATIONS], len(found) - citations.MAX_CITATIONS
         checks = await citations.Checker(self.ctx.waterfall, self.ctx.pool).check_all(
             cites, check_quotes=check_quotes
@@ -583,7 +593,10 @@ class Wire:
     async def cite(self, text: str | list[str], check_quotes: bool = True) -> str:
         """Check an answer's sources: [[UNSOURCED]] markers, dead links, quotes, provenance."""
         t0 = time.perf_counter()
-        checks, claims, dropped = await self._cite_checks(text, check_quotes)
+        try:
+            checks, claims, dropped = await self._cite_checks(text, check_quotes)
+        except ValueError as e:
+            return self._error("cite", e)
         whole = "\n".join(text) if isinstance(text, list) else text
         loose = citations.unlinked_quotes(whole) if check_quotes else 0
         report, evidence = citations.render(checks, claims, dropped, loose)
