@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 ROUTE_TTL_S = 24 * 3600
+MAX_ROUTES = 500
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS domain_routes (
@@ -64,4 +65,9 @@ class Ledger:
             self._db.execute(
                 "INSERT OR REPLACE INTO domain_routes VALUES (?, ?, ?, ?, ?)",
                 (domain, stage, cf_clearance, user_agent, int(time.time())),
+            )
+            self._db.execute(
+                "DELETE FROM domain_routes WHERE rowid IN (SELECT rowid FROM domain_routes"
+                " ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+                (MAX_ROUTES,),
             )
