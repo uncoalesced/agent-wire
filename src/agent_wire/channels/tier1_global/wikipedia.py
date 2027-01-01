@@ -1,7 +1,7 @@
 """Wikipedia: clean plain-text extract (no [1] citations, no edit links) with section slicing."""
 
 import re
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from agent_wire.channels.base import Channel, WireUnsupported, html_text
 from agent_wire.compression.anchor_slicer import slice_section
@@ -49,8 +49,10 @@ def parse_wiki_url(url: str) -> tuple[str, str]:
     if parts.path.startswith("/wiki/"):
         title = unquote(parts.path[len("/wiki/") :])
     elif "title=" in parts.query:
-        title = unquote(re.search(r"title=([^&]+)", parts.query)[1])
+        title = parse_qs(parts.query).get("title", [""])[0]
     else:
+        title = ""
+    if not title.strip():
         raise WireUnsupported("wikipedia: expected /wiki/<Title>")
     return host, title.replace("_", " ")
 
@@ -64,7 +66,7 @@ class WikipediaChannel(Channel):
                f"&inprop=url&redirects=1&format=json&formatversion=2&titles={quote(title)}")  # fmt: skip
         data, f = await self.fetch_json(api)
         pages = data.get("query", {}).get("pages", [])
-        if not pages or pages[0].get("missing"):
+        if not pages or pages[0].get("missing") or pages[0].get("invalid"):
             raise WireUnsupported(f"no Wikipedia article {title!r} on {host}")
         page = pages[0]
         body, headings = extract_to_markdown(page.get("extract", ""))
