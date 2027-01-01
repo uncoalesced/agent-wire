@@ -28,9 +28,13 @@ class FakePool:
         self.calls = []
 
     async def get(self, url, *, headers=None, cookies=None, impersonate="chrome", params=None,
-                  timeout=None, method="GET", json_body=None, allow_private=False):  # fmt: skip
-        self.calls.append({"url": url, "cookies": cookies, "imp": impersonate, "headers": headers})
-        return self.handler(url, cookies=cookies, impersonate=impersonate, params=params)
+                  timeout=None, method="GET", json_body=None, allow_private=False,
+                  clearance=None):  # fmt: skip
+        self.calls.append({"url": url, "cookies": cookies, "imp": impersonate, "headers": headers,
+                           "clearance": clearance})  # fmt: skip
+        return self.handler(
+            url, cookies=cookies, clearance=clearance, impersonate=impersonate, params=params
+        )
 
 
 class FakeVault:
@@ -194,10 +198,10 @@ def test_browser_clearance_is_reused_at_stage2(tmp_path):
     browser = FakeBrowser((page(), "cf-token", "Mozilla/5.0 Test"))
     state = {"cleared": False}
 
-    def handler(url, cookies, **k):
+    def handler(url, cookies, clearance, **k):
         if "archive.org" in url:
             return page(body=b'{"archived_snapshots": {}}', ctype="application/json", url=url)
-        if state["cleared"] and cookies and cookies.get("cf_clearance") == "cf-token":
+        if state["cleared"] and clearance == "cf-token":
             return page()
         return page(403, CF)
 
@@ -212,6 +216,15 @@ def test_browser_clearance_is_reused_at_stage2(tmp_path):
     f = run(wf.fetch(URL))
     assert f.stage == 2 and f.auth == "none"  # clearance cookie is not a user session
     assert pool.calls[0]["headers"]["User-Agent"] == "Mozilla/5.0 Test"
+    assert pool.calls[0]["cookies"] is None
+    run(wf.fetch(URL))  # the reuse must not wipe the clearance for the read after it
+    assert ledger.get_route("example.com")["cf_clearance"] == "cf-token"
+
+    pool.calls.clear()
+    with pytest.raises(WireFetchError):
+        run(wf.fetch(URL, anonymous=True, browser=False))
+    assert ledger.get_route("example.com")
+    assert not any(c["clearance"] for c in pool.calls)
 
 
 def test_private_paths_raise_before_any_network():
