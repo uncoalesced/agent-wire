@@ -11,6 +11,7 @@ from agent_wire.channels.base import (
     WireUnsupported,
     html_to_markdown,
     listing,
+    tree_keep,
     ts,
 )
 from agent_wire.engine.waterfall import WireFetchError
@@ -54,12 +55,14 @@ def _tags(a: dict) -> str | None:
     return ", ".join(raw) if isinstance(raw, list) else raw or None
 
 
-def _comments(items: list, depth: int = 0) -> list[WireComment]:
+def _comments(items: list, depth: int = 0, keep: set[int] | None = None) -> list[WireComment]:
+    if keep is None:
+        keep = tree_keep(items)
     return [WireComment(id=c.get("id_code") or str(i), body=html_to_markdown(c.get("body_html") or ""),
                         author_handle=(c.get("user") or {}).get("username"),
                         timestamp=ts(c.get("created_at")), depth=depth,
-                        replies=_comments(c.get("children") or [], depth + 1))
-            for i, c in enumerate(items)]  # fmt: skip
+                        replies=_comments(c.get("children") or [], depth + 1, keep))
+            for i, c in enumerate(items) if id(c) in keep]  # fmt: skip
 
 
 class DevToChannel(Channel):
@@ -105,14 +108,20 @@ class DevToChannel(Channel):
         a, f = await self.fetch_json(f"{API}/articles/{parts[0]}/{parts[1]}")
         comments = []
         if include_comments and a.get("id"):
-            raw, _ = await self.fetch_json(f"{API}/comments?a_id={a['id']}")
-            comments = await asyncio.to_thread(_comments, raw)
+            comments = await self.optional(self._thread(a["id"]), [])
+        body = a.get("body_markdown") or await asyncio.to_thread(
+            html_to_markdown, a.get("body_html") or ""
+        )
         return self.doc(
             f, url, title=a.get("title"), author_handle=(a.get("user") or {}).get("username"),
             timestamp=ts(a.get("published_at")), score=a.get("public_reactions_count"),
-            body=a.get("body_markdown") or html_to_markdown(a.get("body_html") or ""),
+            body=body,
             comments=comments, metadata={"tags": _tags(a), "comments": a.get("comments_count")},
         )  # fmt: skip
+
+    async def _thread(self, article_id) -> list[WireComment]:
+        raw, _ = await self.fetch_json(f"{API}/comments?a_id={article_id}")
+        return await asyncio.to_thread(_comments, raw)
 
 
 CHANNEL = DevToChannel
