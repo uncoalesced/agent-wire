@@ -73,16 +73,17 @@ class Notifier:
     def __init__(self, enabled: bool | None = None, stderr: bool = True):
         self.enabled = os.environ.get(NOTIFY_ENV, "1") != "0" if enabled is None else enabled
         self.stderr = stderr
-        self._host_last: dict[str, float] = {}
+        self._host_last: dict[tuple[str, int], float] = {}
         self._sent: list[float] = []
 
-    def _allow(self, host: str, now: float) -> bool:
-        if now - self._host_last.get(host, -HOST_COOLDOWN_S) < HOST_COOLDOWN_S:
+    def _allow(self, host: str, tier: int, now: float) -> bool:
+        key = (host, tier)  # a high-risk alert is not silenced by an ordinary one before it
+        if now - self._host_last.get(key, -HOST_COOLDOWN_S) < HOST_COOLDOWN_S:
             return False
         self._sent = [t for t in self._sent if now - t < 60]
         if len(self._sent) >= MAX_PER_MINUTE:
             return False
-        self._host_last[host] = now
+        self._host_last[key] = now
         self._sent.append(now)
         return True
 
@@ -90,7 +91,7 @@ class Notifier:
         """Deliver one alert; True when a desktop notification was launched."""
         if self.stderr:
             print(stderr_line(a, alert_id), file=sys.stderr, flush=True)
-        if not self.enabled or not self._allow(host_of(a.url) or a.tool, time.monotonic()):
+        if not self.enabled or not self._allow(host_of(a.url) or a.tool, a.tier, time.monotonic()):
             return False
         title = "agent-wire: " + ("high-risk request refused" if a.tier >= T2
                                   else "prompt injection on a page")  # fmt: skip
