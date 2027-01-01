@@ -13,7 +13,7 @@ import re
 import socket
 import unicodedata
 from urllib.parse import unquote, urlsplit, urlunsplit
-from urllib.request import getproxies_environment
+from urllib.request import getproxies_environment, proxy_bypass_environment
 
 from agent_wire.engine.errors import WireBlockedError, WireDNSError
 from agent_wire.shield import events as ev
@@ -128,7 +128,7 @@ def check_url(url: str) -> None:
     except ValueError:
         raise WireBlockedError(f"{url}: blocked: malformed URL") from None
     if parts.scheme.lower() not in SCHEMES:
-        ev.record("outbound", "non-web-scheme", ev.T2, f"{parts.scheme or 'schemeless'}: URL",
+        ev.record("outbound", "non-web-scheme", ev.T2, "not an http(s) address",
                   ev.REFUSED, url=url)  # fmt: skip
         raise WireBlockedError(f"{url}: blocked: only http(s) URLs are read")
     host = parts.hostname
@@ -151,6 +151,14 @@ def check_url(url: str) -> None:
 async def _resolve(host: str, port: int) -> list[str]:
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     return [info[4][0] for info in infos]
+
+
+def _proxied(scheme: str, host: str) -> bool:
+    """Whether curl hands this host to a proxy, so that the proxy and not curl looks it up."""
+    env = getproxies_environment()
+    # curl reads http_proxy in lower case only; where that matters, HTTP_PROXY does not count
+    own = os.environ.get("http_proxy") if scheme == "http" else env.get(scheme)
+    return bool(own or env.get("all")) and not proxy_bypass_environment(host, env)
 
 
 async def check_resolved(url: str) -> str | None:
@@ -176,7 +184,7 @@ async def check_resolved(url: str) -> str | None:
     try:
         addresses = await _resolve(host, port)
     except (OSError, UnicodeError):
-        if getproxies_environment():
+        if _proxied(parts.scheme.lower(), host):
             return None
         raise WireDNSError(f"{host}: the name does not resolve") from None
     ips = []
