@@ -5,7 +5,7 @@ import re
 CONTEXT_LINES = 5
 
 _LINE_ANCHOR = re.compile(r"#L(\d+)(?:-L?(\d+))?$")
-_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+_HEADING = re.compile(r"^(#{1,6})\s+(\S.*)")  # linear: closing #s are stripped in Python
 
 
 def parse_line_anchor(url: str) -> tuple[int, int] | None:
@@ -17,6 +17,8 @@ def parse_line_anchor(url: str) -> tuple[int, int] | None:
 
 def slice_lines(text: str, start: int, end: int, context: int = CONTEXT_LINES) -> str:
     lines = text.splitlines()
+    if start > len(lines):
+        return f"(no line {start}: the file has {len(lines)} lines)"
     lo, hi = max(1, start - context), min(len(lines), end + context)
     width = len(str(hi))
     return "\n".join(f"{n:>{width}}| {lines[n - 1]}" for n in range(lo, hi + 1))
@@ -40,6 +42,6 @@ def slice_section(markdown: str, section: str) -> str | None:
             if m and len(m[1]) <= level:
                 break
             out.append(line)
-        elif m and slugify(m[2]) == target:
+        elif m and slugify(m[2].rstrip().rstrip("#")) == target:
             out, level = [line], len(m[1])
     return "\n".join(out) if out else None
