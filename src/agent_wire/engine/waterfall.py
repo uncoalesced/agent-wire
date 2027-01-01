@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from curl_cffi.requests.exceptions import RequestException
 
+from agent_wire.config import PQ_ONLY_ENV, pq_only
 from agent_wire.engine.challenge import is_auth_wall, is_blocked
 from agent_wire.engine.errors import WireDNSError, WireFetchError
 from agent_wire.engine.http_pool import Fetched, HttpPool, registrable_domain, strip_auth
@@ -136,6 +137,8 @@ class Waterfall:
         if self.ledger and route and not anonymous:  # it ran without the clearance
             self.ledger.clear_route(domain)
         detail = f"HTTP {last.status}" if last else "; ".join(errors) or "no stage succeeded"
+        if pq_only():
+            detail += f"; {PQ_ONLY_ENV} refuses a site without post-quantum key exchange"
         raise WireFetchError(f"{url}: all waterfall stages failed ({detail})")
 
     async def _run(self, stage, url, domain, route, cookies, mirrors, req, archive, browser):

@@ -11,7 +11,7 @@ from pathlib import Path
 import tiktoken
 
 from agent_wire.compression.dam_formatter import format_comments
-from agent_wire.config import init_wire_home
+from agent_wire.config import init_wire_home, pq_only
 from agent_wire.models import WireComment
 
 HEADER_TOKENS = 200
@@ -55,7 +55,8 @@ def _encoding() -> "tiktoken.Encoding | ApproxEncoding":
     # tiktoken caches its BPE file in the OS temp dir by default; keep it in WIRE_HOME instead.
     cache_dir = init_wire_home() / "tiktoken"
     cached = Path(os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(cache_dir))) / _BPE_FILE
-    if os.environ.get(OFFLINE_ENV) == "1" and not cached.is_file():
+    offline = os.environ.get(OFFLINE_ENV) == "1" or pq_only()  # tiktoken brings its own client
+    if offline and not cached.is_file():
         return ApproxEncoding()
     try:
         try:

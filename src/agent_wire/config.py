@@ -27,6 +27,13 @@ PROFILES = {
 }
 
 
+PQ_ONLY_ENV = "WIRE_PQ_ONLY"  # "1": refuse any connection without post-quantum key exchange
+
+
+def pq_only() -> bool:
+    return os.environ.get(PQ_ONLY_ENV) == "1"
+
+
 def _client_dir(path: Path) -> Path | None:
     for p in (path, *path.parents):
         if p.name in CLIENT_DIRS:

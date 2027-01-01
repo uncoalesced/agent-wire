@@ -13,11 +13,12 @@ from email.message import Message
 from http.cookiejar import CookieJar
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from curl_cffi import CurlOpt
+from curl_cffi import CurlOpt, CurlSslVersion
 from curl_cffi.requests import AsyncSession
 from curl_cffi.requests.exceptions import Timeout
 
 from agent_wire import __version__
+from agent_wire.config import pq_only
 from agent_wire.engine.errors import WireFetchError
 from agent_wire.firewall.outbound_privacy import check_request, loads
 from agent_wire.firewall.ssrf_guard import ascii_url, check_resolved
@@ -27,6 +28,8 @@ OVERALL_FACTOR = 4  # a whole request, redirects and body included, gets this ma
 USER_AGENT = f"agent-wire/{__version__} (+https://github.com/uncoalesced/agent-wire)"
 MAX_REDIRECTS = 8
 MAX_COOKIE_REDIRECTS = 5
+PQ_GROUP = "X25519MLKEM768"
+_CLASSICAL_PROFILES = frozenset({None, "chrome_android"})  # curl_cffi gives these X25519 only
 MAX_WARM_HOSTS = 32  # connections kept open per pool
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 MAX_BODY_ENV = "WIRE_MAX_BODY_MB"
@@ -272,9 +275,18 @@ class HttpPool:
 def _open(impersonate: str | None, jar: CookieJar, pin: str | None = None) -> AsyncSession:
     s = AsyncSession(impersonate=impersonate)
     s.cookies = jar  # a CookieJar is kept by reference, so sessions given the same one share it
-    if pin:
-        s.curl_options = {CurlOpt.RESOLVE: [pin]}
+    s.curl_options = tls_options(impersonate) | ({CurlOpt.RESOLVE: [pin]} if pin else {})
     return s
+
+
+def tls_options(impersonate: str | None = None) -> dict:
+    """Post-quantum key exchange (RFC 10024), so traffic recorded today can't be read by a quantum
+    computer later. A site without it falls back to X25519, unless WIRE_PQ_ONLY refuses that."""
+    if pq_only():  # TLS 1.2 has no post-quantum key exchange, so it is out too
+        return {CurlOpt.SSL_EC_CURVES: PQ_GROUP, CurlOpt.SSLVERSION: CurlSslVersion.TLSv1_3}
+    if impersonate in _CLASSICAL_PROFILES:
+        return {CurlOpt.SSL_EC_CURVES: f"{PQ_GROUP}:X25519:P-256:P-384"}
+    return {}  # the browser profile already offers it, in that browser's own order
 
 
 async def _abort(r) -> None:
@@ -321,7 +333,8 @@ async def _follow(lease, impersonate, method, url, kwargs, *, cookies, clearance
     site = registrable_domain(urlsplit(url).hostname)
     current = url
     for hop in range(hops + 1):
-        if not allow_private and (cookies or clearance or _has_auth(kwargs["headers"])):
+        private = cookies or clearance or _has_auth(kwargs["headers"])
+        if not allow_private and (private or pq_only()):
             current = _secured(current)
         pin = None if allow_private else await check_resolved(current)
         current = ascii_url(current)

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from agent_wire.config import pq_only
 from agent_wire.engine.challenge import _HARD
 from agent_wire.engine.errors import WireDNSError, WireFetchError
 from agent_wire.engine.http_pool import Fetched
@@ -35,6 +36,8 @@ class StealthBrowser:
 
     @staticmethod
     def available() -> bool:
+        if pq_only():  # the browser negotiates for itself, so nothing here could enforce it
+            return False
         return bool(importlib.util.find_spec("camoufox") or importlib.util.find_spec("playwright"))
 
     async def render(self, url: str) -> tuple[Fetched | None, str | None, str | None]:

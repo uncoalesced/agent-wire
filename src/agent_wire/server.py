@@ -27,7 +27,7 @@ from agent_wire.compression.bm25_slicer import (
     truncate_tokens,
 )
 from agent_wire.compression.dam_formatter import envelope, format_comments, render_document
-from agent_wire.config import get_profile, init_wire_home
+from agent_wire.config import get_profile, init_wire_home, pq_only
 from agent_wire.engine.http_pool import HttpPool, registrable_domain, scope
 from agent_wire.engine.stealth_browser import StealthBrowser
 from agent_wire.engine.waterfall import Waterfall
@@ -629,6 +629,8 @@ class Wire:
             "import a browser login: wire auth login <site> --from-browser (CLI only; Chrome, "
             + "Edge and Brave need agent-wire-cli[browser-cookies])",
             f"stage-4 browser: {'available' if self.browser.available() else 'not installed (pip install agent-wire-cli[stealth])'}",
+            "key exchange: post-quantum hybrid (X25519MLKEM768) "
+            + ("required by WIRE_PQ_ONLY" if pq_only() else "offered to every site"),
             "route cache: " + (", ".join(f"{d}→stage {s}" for d, s in routes) or "empty"),
             f"session buffer: {len(self.buffer)} pages, {self.buffer.total_bytes // 1024} KB",
             self.shield.status_line(),
