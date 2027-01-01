@@ -29,24 +29,35 @@ BLOCKED_PRIVATE_PATHS = (
     "/password", "/sessions", "/ads_manager",
 )  # fmt: skip
 _BLOCKED_SEGMENTS = frozenset(p.lstrip("/") for p in BLOCKED_PRIVATE_PATHS)
+# Words that are private on one site and ordinary on others.
+_BLOCKED_ON_HOST = {
+    "reddit.com": frozenset({"message"}),
+    "linkedin.com": frozenset({"messaging"}),
+    "instagram.com": frozenset({"direct", "direct_v2", "accounts"}),
+    "x.com": frozenset({"dm"}),
+    "twitter.com": frozenset({"dm"}),
+}
+_LOGIN_PAGE = ["accounts", "login"]  # where an expired session lands: must read as a login wall
 
 
-def _path_segments(path: str) -> set[str]:
+def _path_segments(path: str) -> tuple[set[str], list[str]]:
     """Every segment the server may see: percent-decoded until stable, `;params` and dot-segments
-    resolved (as curl does), plus the raw ones, so no spelling of /settings slips past."""
+    resolved (as curl does), plus the raw ones, so no spelling of /settings slips past. File
+    extensions are dropped (/settings.json). Also the resolved path on its own."""
     for _ in range(8):
         decoded = unquote(path)
         if decoded == path:
             break
         path = decoded
     raw = [seg.split(";")[0] for seg in path.lower().replace("\\", "/").split("/")]
+    raw = [seg if seg in (".", "..") else seg.split(".")[0] or seg for seg in raw]
     resolved: list[str] = []
     for seg in raw:
         if seg == "..":
             resolved and resolved.pop()
-        elif seg != ".":
+        elif seg not in ("", "."):
             resolved.append(seg)
-    return {*raw, *resolved}
+    return {*raw, *resolved}, resolved
 
 
 def check_request(method: str, url: str, *, authenticated: bool) -> None:
@@ -61,7 +72,15 @@ def check_request(method: str, url: str, *, authenticated: bool) -> None:
         ev.record("outbound", "authenticated-write", ev.T2,
                   f"cookie-bearing {method.upper()} request", ev.REFUSED, url=url)  # fmt: skip
         raise WirePrivacyBlockError(f"authenticated {method} blocked: read-only only")
-    if blocked := _BLOCKED_SEGMENTS.intersection(_path_segments(urlsplit(url).path)):
+    parts = urlsplit(url)
+    host, words = (parts.hostname or "").rstrip("."), _BLOCKED_SEGMENTS
+    for domain, extra in _BLOCKED_ON_HOST.items():
+        if host == domain or host.endswith("." + domain):
+            words = words | extra
+    segments, resolved = _path_segments(parts.path)
+    if resolved == _LOGIN_PAGE:
+        segments = segments - {"accounts"}
+    if blocked := words & segments:
         ev.record("outbound", "private-path", ev.T2,
                   f"cookie-bearing request to /{min(blocked)}", ev.REFUSED, url=url)  # fmt: skip
         raise WirePrivacyBlockError(f"private account path blocked: /{min(blocked)}")
