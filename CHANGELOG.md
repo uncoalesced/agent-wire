@@ -29,6 +29,7 @@ A full audit of the code, and the fixes for what it found. Several affect securi
 - **Private addresses:** connections go to the address that was checked. A name that can't be resolved is refused (the archive copy is still tried; behind a proxy the proxy does the lookup), non-ASCII and percent-encoded spellings are covered, and the headless browser refuses redirects to private addresses.
 - **Hidden text:** more hiding styles are caught, and invisible characters are removed from plain text, JSON and captions as well. Comment authors and end markers can't be forged, and nothing a server sends, such as a redirect address or a content type, appears outside the quoted block.
 - **Archives** are never sent an address with a password, a signature or a token in it, nor an internal name.
+- **Private addresses** are also redacted right before a full stop or colon.
 - **Alert records** redact secrets before cutting the text, so half a token is not stored.
 - **Windows:** PowerShell, used for notifications, runs by its full path, and a `gh` in the current folder is ignored.
 - **Dependencies:** `orjson` is gone (four advisories, no fixed release). `filelock`, `lxml-html-clean` and `av` moved to fixed versions. `starlette` is now declared.
