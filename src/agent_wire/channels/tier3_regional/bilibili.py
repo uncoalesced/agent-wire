@@ -1,11 +1,12 @@
 """Bilibili: video info, CC subtitles, hot comments, search, popular feed — in-process WBI signing."""
 
+import asyncio
 import hashlib
 import re
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
-from agent_wire.channels.base import Channel, WireUnsupported, listing, ts
+from agent_wire.channels.base import Channel, WireUnsupported, listing, on_host, ts
 from agent_wire.engine.http_pool import Fetched
 from agent_wire.engine.waterfall import WireFetchError
 from agent_wire.firewall.outbound_privacy import parse_json
@@ -91,30 +92,21 @@ class BilibiliChannel(Channel):
         return self._key
 
     async def read(self, url, *, query=None, section=None, include_comments=True):
-        if (urlsplit(url).hostname or "").endswith("b23.tv"):
+        if on_host(url, "b23.tv"):
             url = (await self._get(url)).url  # short link -> video page
         m = _BVID.search(url)
         if not m:
             raise WireUnsupported("bilibili: expected a /video/BV... URL")
         view, f = await self._api("/x/web-interface/wbi/view", {"bvid": m[1]}, sign=True)
-        transcript = await self._subtitles(m[1], view.get("cid"))
-        comments = []
-        if include_comments and view.get("aid"):
-            try:
-                rep, _ = await self._api(
-                    "/x/v2/reply/wbi/main",
-                    {"oid": view["aid"], "type": 1, "mode": 3, "ps": 20},
-                    sign=True,
-                )
-                comments = parse_replies(rep.get("replies") or [])
-            except (WireFetchError, WireUnsupported, ValueError, KeyError):
-                comments = []
+        aid = view.get("aid") if include_comments else None
+        transcript, comments = await asyncio.gather(
+            self.optional(self._subtitles(m[1], view.get("cid")), ""),
+            self.optional(self._comments(aid), []),
+        )
         stat = view.get("stat", {})
         parts = [
             view.get("desc") or "",
-            f"## 字幕 Transcript\n{transcript}"
-            if transcript
-            else "_No CC subtitles (AI subtitles need a login)._",
+            f"## 字幕 Transcript\n{transcript}" if transcript else "_No CC subtitles._",
         ]
         return self.doc(
             f, f"https://www.bilibili.com/video/{m[1]}", title=view.get("title"),
@@ -125,21 +117,26 @@ class BilibiliChannel(Channel):
                       "length": f"{(view.get('duration') or 0) // 60}m"},
         )  # fmt: skip
 
+    async def _comments(self, aid) -> list[WireComment]:
+        if not aid:
+            return []
+        rep, _ = await self._api(
+            "/x/v2/reply/wbi/main", {"oid": aid, "type": 1, "mode": 3, "ps": 20}, sign=True
+        )
+        return parse_replies(rep.get("replies") or [])
+
     async def _subtitles(self, bvid: str, cid) -> str:
         if not cid:
             return ""
-        try:
-            player, _ = await self._api("/x/player/wbi/v2", {"bvid": bvid, "cid": cid}, sign=True)
-            subs = (player.get("subtitle") or {}).get("subtitles") or []
-            if not subs:
-                return ""
-            sub = next((s for s in subs if s.get("lan", "").startswith("zh")), subs[0])
-            url = sub["subtitle_url"]
-            f = await self._get(url if url.startswith("http") else f"https:{url}")
-            lines = parse_json(f.content).get("body", [])
-            return to_paragraphs([(float(x.get("from", 0)), x.get("content", "")) for x in lines])
-        except (WireFetchError, WireUnsupported, ValueError, KeyError):
+        player, _ = await self._api("/x/player/wbi/v2", {"bvid": bvid, "cid": cid}, sign=True)
+        subs = (player.get("subtitle") or {}).get("subtitles") or []
+        if not subs:
             return ""
+        sub = next((s for s in subs if s.get("lan", "").startswith("zh")), subs[0])
+        url = sub["subtitle_url"]
+        f = await self._get(url if url.startswith("http") else f"https:{url}")
+        lines = parse_json(f.content).get("body", [])
+        return to_paragraphs([(float(x.get("from", 0)), x.get("content", "")) for x in lines])
 
     async def search(self, query, *, limit=5, sort="relevance"):
         order = {"new": "pubdate", "top": "click"}.get(sort, "totalrank")
