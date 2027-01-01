@@ -57,7 +57,7 @@ kill_switch = "KILL"                                # file name inside WIRE_HOME
 audit = true                                        # signed audit log
 ```
 
-- **Domains** match the host or any subdomain on a dot boundary (`github.com` allows `api.github.com`, not `evilgithub.com` or `github.com.evil.io`). The check runs on every URL the server fetches, including each redirect hop and endpoints you configured yourself (SearXNG, webhooks, transcription), so add those hosts to `allow_domains` if you use it. That way an allowed site cannot redirect an agent to a denied one.
+- **Domains** match the host or any subdomain on a dot boundary (`github.com` allows `api.github.com`, not `evilgithub.com` or `github.com.evil.io`). The check runs on every URL the server fetches, including each redirect hop, so an allowed site cannot redirect an agent to a denied one. It also covers endpoints you configured yourself (SearXNG, webhooks, transcription): if you use `allow_domains`, list their hosts too.
 - **Disabled tools** are refused directly and inside scripts.
 - **Budgets** count calls and returned bytes in memory per server process and reset at midnight UTC. A restart resets them; persist them yourself if that matters.
 - **Kill switch.** Create the file (an empty file named `KILL` inside `WIRE_HOME`) and every call is refused with `KILLED` until you delete it.
