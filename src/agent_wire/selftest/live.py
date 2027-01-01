@@ -23,6 +23,7 @@ PROBES: dict[str, tuple[str, str] | None] = {
     "fediverse": ("read", "https://bsky.app/profile/bsky.app"),
     "archive": ("search", "example.com"),
     "polymarket": ("search", "election"),
+    "predictasiax": ("search", "bitcoin"),
     "news": ("search", "artificial intelligence"),
     "stocktwits": ("feed", "$NVDA"),
     "devto": ("read", "https://dev.to/t/ai"),
