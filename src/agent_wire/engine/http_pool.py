@@ -6,13 +6,12 @@ from dataclasses import dataclass
 from email.message import Message
 from urllib.parse import urljoin, urlsplit
 
-import orjson
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
 
 from agent_wire import __version__
 from agent_wire.engine.errors import WireFetchError
-from agent_wire.firewall.outbound_privacy import check_request
+from agent_wire.firewall.outbound_privacy import check_request, loads
 from agent_wire.firewall.ssrf_guard import check_resolved
 
 DEFAULT_TIMEOUT = 12  # a stalled stage should fail fast and let the waterfall escalate
@@ -77,7 +76,7 @@ class Fetched:
             return self.content.decode("utf-8", errors="replace")
 
     def json(self):
-        return orjson.loads(self.content)
+        return loads(self.content)
 
 
 class HttpPool:
