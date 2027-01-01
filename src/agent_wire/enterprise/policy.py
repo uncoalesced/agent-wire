@@ -21,7 +21,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from agent_wire.firewall.ssrf_guard import decode_host
+from agent_wire.firewall.ssrf_guard import ascii_host, decode_host
 
 
 class PolicyError(ValueError):
@@ -33,7 +33,7 @@ def _host_of(url: str) -> str:
         host = urlsplit(url).hostname or ""
     except ValueError:
         return ""
-    return decode_host(host).lower().rstrip(".")
+    return ascii_host(decode_host(host)).lower().rstrip(".")
 
 
 def _on(host: str, domain: str) -> bool:
@@ -79,7 +79,7 @@ def _clean(raw: dict) -> dict:
         if key in ("allow_domains", "deny_domains", "disabled_tools"):
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                 raise PolicyError(f"{key} must be a list of strings")
-            value = [v.strip().lower().rstrip(".") for v in value if v.strip()]
+            value = [ascii_host(v.strip().lower()).rstrip(".") for v in value if v.strip()]
             out[key] = frozenset(value) if key == "disabled_tools" else tuple(value)
         elif key == "kill_switch":
             if not isinstance(value, str) or not value or "/" in value or "\\" in value:
