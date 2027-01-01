@@ -179,6 +179,9 @@ def make_plan(topic: str = "", *, days: int = 30, sources=None, mode: str = "aut
     topic = (topic or "").strip()
     chosen = normalize_sources(sources)
 
+    github_user = (github_user or "").strip().lstrip("@").strip("/") or None
+    if github_user and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", github_user):
+        raise ValueError(f"not a GitHub user name: {github_user!r}")
     if mode == "auto":
         if github_user and not topic:
             mode = "person"
@@ -190,9 +193,11 @@ def make_plan(topic: str = "", *, days: int = 30, sources=None, mode: str = "aut
             mode = "topic"
     if mode not in ("topic", "compare", "discover", "person"):
         raise ValueError("mode must be auto, topic, compare, discover or person")
+    if mode == "person" and not github_user:
+        raise ValueError("mode person needs github_user")
 
     plan = Plan(topic=topic, mode=mode, days=days, since=since, until=until, depth=depth,
-                sources=[], github_user=github_user.lstrip("@") if github_user else None)  # fmt: skip
+                sources=[], github_user=github_user)  # fmt: skip
     plan.tickers = [t.upper() for t in _TICKER.findall(topic)]
     if mode == "compare":
         plan.subjects = [s.strip() for s in _VS.split(topic) if s.strip()][:4]
