@@ -1,5 +1,7 @@
 """The `wire.*` functions a Code Mode script can call, and the API declaration the model reads."""
 
+from functools import partial
+
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic.alias_generators import to_camel
 
@@ -98,7 +100,7 @@ NAMES = tuple(BINDINGS)
 async def call(wire, name: str, args: list) -> tuple[object, int]:
     if name not in BINDINGS:
         raise TypeError(f"wire.{name} does not exist")
-    return await BINDINGS[name](wire, args)
+    return await wire.governed(f"wire_{name}", repr(args), partial(BINDINGS[name], wire, args))
 
 
 API = """\
