@@ -46,7 +46,7 @@ PLATFORMS = {
     "x": "x", "twitter": "x",
     "github": "github", "gh": "github",
     "youtube": "youtube", "yt": "youtube",
-    "hn": "hackernews", "hackernews": "hackernews", "lobsters": "hackernews",
+    "hn": "hackernews", "hackernews": "hackernews",
     "stackoverflow": "stackoverflow", "so": "stackoverflow", "stackexchange": "stackoverflow",
     "wikipedia": "wikipedia", "wiki": "wikipedia",
     "rss": "rss", "atom": "rss",
