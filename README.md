@@ -76,7 +76,7 @@ uvx agent-wire-cli install --client auto
 
 It finds the agent clients on your machine, shows what it will write, and asks first (`--yes` skips the question). Restart your agent afterwards. On PyPI the package is `agent-wire-cli`, because `agent-wire` was too close to an existing name. The shell command is `wire`.
 
-To pick one client, use `--client <name>`. Add `--dry-run` to see the changes first. Existing config is merged, never overwritten: other servers, comments and variables you added stay, and a JSON or TOML config file that doesn't parse is refused instead of replaced. Open your agent below.
+To pick one client, use `--client <name>`. Add `--dry-run` to see the changes first. Existing config is merged, never overwritten: other servers, and variables you added to ours, stay, and a JSON or TOML config file that doesn't parse is refused instead of replaced. Open your agent below.
 
 <details>
 <summary><b>Claude Code</b></summary>

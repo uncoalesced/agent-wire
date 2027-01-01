@@ -28,9 +28,10 @@ WIRE_TOKEN=<16+ random characters> uvx agent-wire-cli serve --transport http --r
 ```
 
 - Remote mode is anonymous only and listens on `127.0.0.1` by default. `--host` can change that, but only together with a token or OAuth; otherwise it refuses to start.
+- Behind an outbound proxy (`HTTPS_PROXY`), names that don't resolve on this machine are looked up by the proxy, so block private ranges there too.
 - It does not terminate TLS. Use a reverse proxy, a tunnel or your platform's gateway for HTTPS, and keep the agent-wire port off the public network. Pass `--allowed-host` (and `--allowed-origin` for browser clients) with the name clients use. Requests under any other name get a 421, including through a tunnel.
 - It uses none of the operator's keys (`GITHUB_TOKEN`, a `gh` login, `EXA_API_KEY`, Reddit and transcription keys) and no headless browser, so GitHub's anonymous rate limit applies and pages that need JavaScript may not read. `WIRE_SEARXNG_URL` still works.
-- Callers share nothing: no "unchanged since last read" answers, no research library, and a short `wire_status` with no paths or sites.
+- Callers share nothing: each tool call has its own cookies and connections, no "unchanged since last read" answers, no research library, and a short `wire_status` with no paths or sites.
 - Prefer a private path (tunnel, private endpoint, gateway) over a public URL. Never run a public URL without authentication: anyone who finds it fetches pages through your connection.
 
 **Authentication.** Either or both of:

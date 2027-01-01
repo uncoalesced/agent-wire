@@ -10,12 +10,12 @@ A full audit of the code, and the fixes for what it found. Several affect securi
 - **Remote mode behind a tunnel or proxy needs `--allowed-host <public host name>`.** Without it, requests get a 421.
 - **Some saved logins need saving again.** Sites under two-part endings that 0.2.5 didn't know (such as `.com.mx`) were stored under the ending itself. Run `wire auth login <site>` again for those.
 - **`wire_cite` is stricter.** Quotes must match word for word, so a paraphrase in quotation marks is now `QUOTE_MISSING`. A true quote from a page with footnote marks inside the sentence can be reported missing too.
-- **`wire_search` can now return an error** where it used to say "no results": when every search engine refused to answer.
+- **`wire_search` can now return an error** where it used to say "no results": when nothing was found and a search engine refused to answer.
 - **`lobsters` is no longer a platform name.** It returned Hacker News. Lobsters links still read.
 - **The `browser-profile/` folder in `WIRE_HOME` is no longer used.** You can delete it.
 
 ### Added
-- **Remote mode.** `wire serve --remote` for hosted clients: anonymous only (no `wire_me`, empty vault, private addresses refused, none of the operator's keys, no headless browser), a bearer token or OAuth required off loopback, `Host` and `Origin` checks, and nothing shared between callers.
+- **Remote mode.** `wire serve --remote` for hosted clients: anonymous only (no `wire_me`, empty vault, private addresses refused, none of the operator's keys, no headless browser), a bearer token or OAuth required off loopback, `Host` and `Origin` checks, and nothing shared between callers, site cookies included.
 - **Clients.** `--client kiro`, `--client copilot` (VS Code), `--client copilot-cli`, and connector values for `--client chatgpt`, `gemini-enterprise` and `copilot-enterprise`.
 - **Enterprise controls** (see ENTERPRISE.md): `policy.toml` (domain allow and deny on every request and redirect hop, disabled tools, call and byte budgets, loop stop, kill switch), a signed hash-chained audit log with `wire audit verify|export`, OAuth JWT validation with scopes, and `--autonomous` for unattended agents. Denials carry stable codes. Policy, scopes and budgets also hold inside `wire_run` scripts.
 - **PredictAsiaX channel**, for prediction markets about Asia. Research uses it only when you name it.
@@ -23,23 +23,24 @@ A full audit of the code, and the fixes for what it found. Several affect securi
 ### Security
 - **GitHub token:** a crafted GitHub link could send the token to an API path outside the repository it named, or over plain http. Repository names and logins are checked.
 - **Cookies and keys go over https only,** on every hop.
-- **Message pages** of Reddit, LinkedIn and Instagram are refused when a saved login is in use. LinkedIn guest job pages are read without your login.
+- **Message and preference pages** of Reddit, LinkedIn and Instagram are refused when a saved login is in use. LinkedIn guest job pages are read without your login.
 - **Local HTTP mode** checks `Host` and `Origin`, which stops a web page from reaching it through DNS rebinding.
-- **Private addresses:** connections go to the address that was checked. A name that can't be resolved is refused (the archive copy is still tried), non-ASCII and percent-encoded spellings are covered, and the headless browser refuses redirects to private addresses.
-- **Hidden text:** more hiding styles are caught, and invisible characters are removed from plain text, JSON and captions as well. Comment authors and end markers can't be forged, and a server's content type can no longer carry text to the model.
+- **Private addresses:** connections go to the address that was checked. A name that can't be resolved is refused (the archive copy is still tried; behind a proxy the proxy does the lookup), non-ASCII and percent-encoded spellings are covered, and the headless browser refuses redirects to private addresses.
+- **Hidden text:** more hiding styles are caught, and invisible characters are removed from plain text, JSON and captions as well. Comment authors and end markers can't be forged, and nothing a server sends, such as a redirect address or a content type, appears outside the quoted block.
+- **Archives** are never sent an address with a password, a signature or a token in it, nor an internal name.
 - **Alert records** redact secrets before cutting the text, so half a token is not stored.
 - **Windows:** PowerShell, used for notifications, runs by its full path, and a `gh` in the current folder is ignored.
 - **Dependencies:** `orjson` is gone (four advisories, no fixed release). `filelock`, `lxml-html-clean` and `av` moved to fixed versions. `starlette` is now declared.
 
 ### Fixed
-- **Citations.** A quote with a changed number, sign or "not" no longer passes. Every quote beside a link is checked, and quotes with no link are listed. Live pages are not called dead. A page behind a login is `BLOCKED`. One bad page no longer loses the report.
-- **Search.** A DuckDuckGo or Brave refusal is reported as one.
+- **Citations.** A quote with a changed number, sign or "not" no longer passes. Quotes of four words or more beside a link are checked, also when they run over a line break, and quotes with no link are counted. Only a missing page or a name that doesn't exist is called dead; a refused or broken connection is unreachable. A page behind a login is `BLOCKED`. One bad page no longer loses the report.
+- **Search.** A DuckDuckGo or Brave refusal is reported as one. Brave now hides the real addresses of its results; that is reported too, and a title is no longer paired with another page's link.
 - **Archived copies.** After one fallback to the Wayback Machine, 0.2.5 kept reading that site from the archive for a day. The live page is now always tried first.
 - **Hostile or odd pages.** One page that fails no longer fails the other pages in the call. Deep nesting, blank pages, Chinese punctuation after a link, and absurd numbers or dates are handled.
 - **Lost text.** Print stylesheets no longer hide the page, an oversized block is cut to fit instead of dropped, and comment budgets count the author line.
 - **Research.** Topic words match whole words ("ai" no longer matches "Email"), the window starts at midnight, and the same post counts once. Watches report what is new since the last report that was delivered. Links in the HTML export work. A locked library no longer loses the brief.
-- **Channels.** An extra that fails (comments, subtitles, ratios, archive copies) no longer fails the page. Yahoo and Screener articles, Reddit wikis and media links, and StockTwits messages open as pages. Reddit sort tabs, Yahoo symbols such as `^GSPC`, and Xiaohongshu short links work. X errors are shown as errors, and site pages such as `/search` are not read as people. A missing arXiv paper, Wikipedia title or Instagram profile is an error, not an empty page.
-- **Installers.** Variables, settings and comments you added to our entry survive a re-install. Linked config files stay links, files saved with a byte-order mark are read, other servers in Hermes keep their place, Codex's own config layout is understood, and one locked file doesn't stop the other clients.
+- **Channels.** An extra that fails (comments, subtitles, ratios, archive copies) no longer fails the page, and missing comments or answers are named in the result. Yahoo and Screener articles, Reddit wikis and media links, and StockTwits messages open as pages. Reddit sort tabs, Yahoo symbols such as `^GSPC`, and Xiaohongshu short links work. X errors are shown as errors, and site pages such as `/search` are not read as people. A missing arXiv paper, Wikipedia title or Instagram profile is an error, not an empty page.
+- **Installers.** Variables and settings you added to our entry survive a re-install, and the first `.bak` of a file is never overwritten. Linked config files stay links, files saved with a byte-order mark are read, other servers in Hermes keep their place, Codex's own config layout is understood, and one locked file doesn't stop the other clients.
 - **Long-lived files.** `cache.db` keeps 500 sites and `alerts.db` 180 days.
 - **Podcasts.** Audio up to 200 MB is accepted, and the show notes survive a failed transcription.
 - **Captions.** Rolling captions no longer lose letters.
@@ -49,7 +50,7 @@ A full audit of the code, and the fixes for what it found. Several affect securi
 ### Faster
 - Connections to a site are reused. During this release's development the new address checks had cost a fresh connection per request; five reads of one host use one connection again.
 - Responses that are not needed are dropped instead of downloaded to the end.
-- Independent requests go out together: a GitHub issue and its comments, a question and its answers, a video and its comments, a quote and its news, and the deep reads, link checks and library lookup in research.
+- Independent requests go out together: a question and its answers, a video and its comments, a quote and its news, and the deep reads, link checks and library lookup in research.
 - Commands that don't start a server no longer load the server library, and the article extractor loads on first use.
 - Clustering in research reads the numbers in each title once.
 - Parsing large pages no longer holds up other calls.
