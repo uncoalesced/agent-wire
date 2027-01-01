@@ -7,6 +7,7 @@ import os
 
 from curl_cffi import CurlMime
 
+from agent_wire.engine.errors import WireFetchError
 from agent_wire.engine.http_pool import HttpPool
 from agent_wire.firewall.outbound_privacy import parse_json
 from agent_wire.media.subtitle_cleaner import to_paragraphs
@@ -42,11 +43,12 @@ async def transcribe(pool: HttpPool, audio_url: str) -> str:
         raise TranscriptionUnavailable(
             "install agent-wire-cli[local-whisper] or set WIRE_TRANSCRIBE_API_KEY for an OpenAI-compatible API"
         )
-    f = await pool.get(audio_url, impersonate=None, timeout=300)
-    if not f.ok or len(f.content) > MAX_AUDIO_BYTES:
-        raise TranscriptionUnavailable(
-            f"audio download failed or too large ({len(f.content)} bytes)"
-        )
+    try:
+        f = await pool.get(audio_url, impersonate=None, timeout=300, max_bytes=MAX_AUDIO_BYTES)
+    except WireFetchError as e:
+        raise TranscriptionUnavailable(f"audio download failed: {e}") from e
+    if not f.ok:
+        raise TranscriptionUnavailable(f"audio download failed (HTTP {f.status})")
     if kind == "local":
         return await asyncio.to_thread(_local, f.content)
     return await _api(pool, f.content, audio_url.rsplit("/", 1)[-1].split("?")[0] or "audio.mp3")
