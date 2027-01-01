@@ -172,10 +172,12 @@ class SearchChannel(Channel):
                 return []
 
         found = await asyncio.gather(*(safe(e) for e in engines))
-        if len(failed) == len(engines):  # blocked is not the same as nothing found
+        if failed and not any(found):  # blocked is not the same as nothing found
+            which = "every search engine failed" if len(failed) == len(engines) else (
+                "no results, and not every search engine answered")  # fmt: skip
             raise WireFetchError(
-                f"every search engine failed ({'; '.join(failed)}). Set WIRE_SEARXNG_URL to a "
-                "SearXNG instance or EXA_API_KEY to add one that does not block this address"
+                f"{which} ({'; '.join(failed)}). Set WIRE_SEARXNG_URL to a SearXNG instance or "
+                "EXA_API_KEY to add one that does not block this address"
             )
         return fuse(found, limit)
 
