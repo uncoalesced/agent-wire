@@ -140,7 +140,8 @@ class Wire:
         self.vault = AnonymousVault(self.home) if remote else CookieVault(self.home)
         self.pool = HttpPool()
         self.browser = StealthBrowser(self.home)
-        self.waterfall = Waterfall(self.pool, self.ledger, self.vault, RateLimiter(), self.browser)
+        self.waterfall = Waterfall(self.pool, self.ledger, self.vault, RateLimiter(),
+                                   None if remote else self.browser)  # fmt: skip
         self.ctx = Context(self.pool, self.waterfall, self.vault, self.ledger)
         self.buffer = RingBuffer()
         self.seen: set[str] = set()  # every link a tool returned this session, for wire_cite
