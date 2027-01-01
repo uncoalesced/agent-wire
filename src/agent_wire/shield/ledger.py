@@ -12,6 +12,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+from agent_wire.cache.sqlite_ledger import open_wal
 from agent_wire.shield.events import Alert
 
 FIELDS = ("ts", "session_id", "tool", "channel", "url", "layer", "rule_id", "tier", "technique",
@@ -42,9 +43,8 @@ def _digest(prev: str, row: dict) -> str:
 class AlertLedger:
     def __init__(self, path: Path):
         self.path = path
-        self._db = sqlite3.connect(path, check_same_thread=False)
+        self._db = open_wal(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
-        self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(SCHEMA)
 
     def close(self) -> None:
