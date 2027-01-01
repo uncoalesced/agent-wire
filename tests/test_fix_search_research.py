@@ -67,6 +67,15 @@ def test_no_hits_and_one_engine_down_are_ordinary(tmp_path):
         search(tmp_path, {"duckduckgo.com": gone(403), "brave.com": page(EMPTY)})
 
 
+def test_brave_hidden_links_are_reported_not_mismatched(tmp_path):
+    hidden = (
+        "<div class='snippet' data-type='web'><a href=\"/go/v1/abc\"><div class='title'>Uv</div></a>"
+        "<a href='https://docs.example/sub'>Sub page</a></div>"
+    )
+    with pytest.raises(WireFetchError, match="brave: answered, but hides"):
+        search(tmp_path, {"duckduckgo.com": gone(403), "brave.com": page(hidden)})
+
+
 def test_malformed_hit_url_does_not_raise():
     assert url_key("http://[abc") == "http://[abc"
     assert len(cluster([Item(hit=hit("one", "http://[abc")), Item(hit=hit("two", "u"))])) == 2
