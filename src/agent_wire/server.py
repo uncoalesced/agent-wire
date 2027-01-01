@@ -696,8 +696,7 @@ DESCRIPTIONS = {
             "bookmarks, notifications, stats."
         ),
         "wire_status": (
-            "Check agent-wire channel health, saved login sessions, and anti-bot route cache in "
-            "under 10ms."
+            "Check agent-wire channel health, saved login sessions, and the anti-bot route cache."
         ),
         "wire_research": (
             "Research what people said about a topic in the last N days (default 30) across Reddit, "
