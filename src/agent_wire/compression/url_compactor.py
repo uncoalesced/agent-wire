@@ -6,12 +6,16 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 _TRACKING = re.compile(r"utm_\w*|fbclid|gclid", re.IGNORECASE)
 _URL = re.compile(r"https?://[^\s<>()\[\]\"']+")
-_MD_LINK = re.compile(r"(?<!!)\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)")
+# One level of brackets inside the text; scans stop at the next one, so "[[[[" stays linear.
+_MD_LINK = re.compile(r"(?<!!)\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)")
 _CODE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`")
 
 
 def clean_url(url: str) -> str:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:  # "https://example.com：点击" is prose around a host, not a URL to clean
+        return url
     if not parts.query:
         return url
     pairs = parse_qsl(parts.query, keep_blank_values=True)
@@ -45,6 +49,7 @@ def compress_links(markdown: str) -> str:
 def compact(text: str) -> str:
     """Clean and fold links outside code; fenced and inline code pass through untouched."""
     code: list[str] = []
+    text = text.replace("\0", "")  # marks the stashed code below
 
     def stash(m: re.Match) -> str:
         code.append(m[0])
