@@ -52,8 +52,10 @@ def stderr_line(a: Alert, alert_id: int | None) -> str:
 
 def _argv(title: str, body: str) -> tuple[list[str], dict[str, str]] | None:
     if sys.platform == "win32":
-        ps = shutil.which("powershell") or shutil.which("pwsh")
-        if not ps:
+        # By full path: a lookup by name would try a powershell.exe in the current folder first.
+        ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+                          "WindowsPowerShell", "v1.0", "powershell.exe")  # fmt: skip
+        if not os.path.exists(ps):
             return None
         env = {**os.environ, "WIRE_ALERT_TITLE": title, "WIRE_ALERT_BODY": body}
         return [ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
