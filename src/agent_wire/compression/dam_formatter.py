@@ -7,7 +7,10 @@ from agent_wire.compression.url_compactor import compact
 from agent_wire.firewall.inbound_shield import spotlight
 from agent_wire.models import WireComment, WireDocument, WireTelemetry
 
-_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_IMAGE = re.compile(r"!\[(?:[^\[\]]|\[[^\[\]]*\])*\]\((?:[^()]|\([^()]*\))*\)")
+# A comment's second line that looks like our own "[score] @author" header.
+_FAKE_AUTHOR = re.compile(r"^([\s>]*)\[(?=[^\]\n]{0,60}\]\s*@)")
+MAX_TITLE, MAX_META = 300, 500  # characters
 _BLANKS = re.compile(r"\n{3,}")
 _AGE_UNITS = (("y", 31_536_000), ("mo", 2_592_000), ("d", 86_400), ("h", 3_600), ("m", 60))
 
@@ -49,14 +52,18 @@ def format_comments(
         age = f" ({relative_age(c.timestamp, now)})" if c.timestamp else ""
         body = [ln for ln in c.body.strip().splitlines() if ln.strip()] or [""]
         lines.append(f"{prefix}[{' | '.join(tags)}] {who}{age}: {body[0]}")
-        lines.extend(" " * len(prefix) + ln for ln in body[1:])
+        lines.extend(" " * len(prefix) + _FAKE_AUTHOR.sub(r"\1\\[", ln) for ln in body[1:])
         if c.replies:
             lines.append(format_comments(c.replies, now, depth + 1))
     return "\n".join(lines)
 
 
+def _cap(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def render_document(doc: WireDocument, now: datetime | None = None) -> str:
-    parts = [f"# {doc.title}"] if doc.title else []
+    parts = [f"# {_cap(doc.title, MAX_TITLE)}"] if doc.title else []
     meta = []
     if doc.author_handle:
         meta.append(f"@{doc.author_handle}")
@@ -64,7 +71,7 @@ def render_document(doc: WireDocument, now: datetime | None = None) -> str:
         meta.append(doc.timestamp.date().isoformat())
     if doc.score is not None:
         meta.append(f"{doc.score:+d}")
-    meta += [f"{k}: {v}" for k, v in doc.metadata.items() if v is not None]
+    meta += [f"{k}: {_cap(str(v), MAX_META)}" for k, v in doc.metadata.items() if v is not None]
     if meta:
         parts.append(" · ".join(meta))
     if body := _IMAGE.sub("", doc.body).strip():
