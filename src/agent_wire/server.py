@@ -33,7 +33,11 @@ from agent_wire.engine.stealth_browser import StealthBrowser
 from agent_wire.engine.waterfall import Waterfall
 from agent_wire.enterprise.governor import PolicyDenied
 from agent_wire.enterprise.governor import build as build_governor
-from agent_wire.firewall.inbound_shield import shield_comments, spotlight
+from agent_wire.firewall.inbound_shield import (
+    shield_comments,
+    spotlight,
+    strip_invisible_unicode,
+)
 from agent_wire.firewall.outbound_privacy import scrub
 from agent_wire.firewall.ssrf_guard import check_url, set_url_policy
 from agent_wire.models import WireComment, WireDocument, WireSearchHit, WireTelemetry
@@ -327,7 +331,10 @@ class Wire:
 
     @staticmethod
     def _error(target: str, exc: Exception) -> str:
-        return f"[WIRE | error | {target}] {type(exc).__name__}: {scrub(str(exc))}"
+        # Above any untrusted block, so a server's words in it are kept short and on one line.
+        text = scrub(" ".join(strip_invisible_unicode(str(exc)).split()))
+        text = text if len(text) <= 500 else text[:500] + "…"
+        return f"[WIRE | error | {target}] {type(exc).__name__}: {text}"
 
     async def _read_one(self, url: str, query, section, include_comments):
         t0 = time.perf_counter()
