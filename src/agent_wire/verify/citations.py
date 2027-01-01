@@ -4,6 +4,7 @@ quoted-text checks, and whether Agent Wire ever saw the link this session."""
 import asyncio
 import re
 import unicodedata
+from bisect import bisect
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -14,7 +15,7 @@ from curl_cffi.requests.exceptions import RequestException
 from agent_wire.channels.tier1_global.web import extract_article
 from agent_wire.engine.challenge import is_auth_wall
 from agent_wire.engine.errors import WireBlockedError
-from agent_wire.engine.waterfall import WireFetchError, wayback_snapshot
+from agent_wire.engine.waterfall import WireFetchError, archivable, wayback_snapshot
 from agent_wire.firewall.outbound_privacy import WirePrivacyBlockError
 from agent_wire.firewall.ssrf_guard import check_url
 
@@ -23,6 +24,12 @@ CDX = "https://web.archive.org/cdx/search/cdx"
 MAX_CITATIONS = 25
 CONCURRENCY = 8
 TIMEOUT_S = 15
+MAX_TEXT = 200_000  # characters of text to check in one call
+MAX_WRAP = 5  # lines a quotation may run over
+_KNOWN_TYPES = frozenset(
+    {"application/pdf", "application/zip", "application/octet-stream", "image/png", "image/jpeg",
+     "image/gif", "image/webp", "image/svg+xml", "audio/mpeg", "video/mp4"}
+)  # fmt: skip
 EXCERPT_CHARS = 200
 MIN_QUOTE_WORDS = 4  # shorter ones are usually a name or a term, not a quotation
 MIN_QUOTE_CHARS = 12
@@ -38,15 +45,16 @@ _CANARY = re.compile(r"\[\[\s*unsourced\s*\]\]", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 # Balanced single-level brackets keep /Foo_(bar) and ?a[0]=1 whole. Chinese and Japanese
 # punctuation ends a link, because the text around it has no spaces.
+_CHAR = r"[^\s()<>\[\]\"'`?。，、；：！？（）「」『』【】《》…“”]"
 _URL_BODY = (
-    r"https?://(?:[^\s()<>\[\]\"'`。，、；：！？（）「」『』【】《》…“”]"
-    r"|\([^\s()<>]*\)|\[[^\s()<>\[\]]*\])+"
+    rf"https?://(?:\[[0-9a-fA-F:.]+\])?(?:{_CHAR}|\([^\s()<>]*\)|\[\d{{1,3}}\])+"
+    rf"(?:\?(?:{_CHAR}|\?|\([^\s()<>]*\)|\[[^\s()<>\[\]]*\])*)?"
 )
 _BARE = re.compile(_URL_BODY)
-_FOOTNOTE = re.compile(r"\[\d{1,3}\]$")
+_FOOTNOTE = re.compile(r"(?:\[\d{1,3}\])+$")
 # Curly quotes may hold one more curly pair; straight ones are paired in order.
 _CURLY = re.compile(r"“((?:[^“”]|“[^“”]*”)*)”|«([^«»]*)»|「([^「」]*)」|„([^„“”]*)[“”]")
-_STRAIGHT = re.compile(r'"([^"]*)"')
+_LIST_ITEM = re.compile(r"\s*(?:[-*+>#|]|\d+[.)])(?:\s|$)")
 _TRAILING = ".,;:!?*_'\""
 _GONE = (
     r"page\b[^.\n]{0,40}?\b(?:not found|not be found|(?:does not|doesn['’]t|no longer) exists?)"
@@ -62,10 +70,6 @@ _SOFT_404_TITLE = re.compile(
 )
 _SOFT_404_BODY = re.compile(rf"\b404\b|{_GONE}", re.IGNORECASE)
 _SOFT_404_OPENING = re.compile(_GONE, re.IGNORECASE)  # without "404", which articles use
-# A name only an internal network answers: a failed lookup must not send it to the archive.
-_INTERNAL = re.compile(
-    r"^[^.]+$|\.(?:local|internal|intranet|corp|lan|home|private|localdomain)$", re.IGNORECASE
-)
 # index.html, /home, /en/ are the home page under another name: redirecting to "/" is no bounce
 _HOME_PATH = re.compile(
     r"^/?(?:index\.\w+|default\.\w+|home|[a-z]{2}(?:[-_][a-z]{2})?)?/?$", re.IGNORECASE
@@ -132,13 +136,51 @@ def find_canaries(text: str) -> list[str]:
     return claims
 
 
+def _marks(line: str) -> list[int]:
+    """Straight quote marks that open or close a quotation. The one in 6" is an inch mark."""
+    marks = []
+    for m in re.finditer('"', line):
+        inch = (
+            m.start()
+            and line[m.start() - 1].isdigit()
+            and not line[m.end() : m.end() + 1].isalnum()
+        )
+        if len(marks) % 2 or not inch:
+            marks.append(m.start())
+    return marks
+
+
+def _unclosed(line: str) -> str:
+    """The mark that closes the quotation this line leaves open, or ""."""
+    line = _CURLY.sub("", line)
+    return "”" if line.count("“") > line.count("”") else '"' if len(_marks(line)) % 2 else ""
+
+
+def _lines(text: str) -> list[str]:
+    """Lines of the text, with a quotation that runs over a line break put back on one line."""
+    lines, out, i = (text or "").splitlines(), [], 0
+    while i < len(lines):
+        joined, last = lines[i], i
+        if mark := _unclosed(lines[i]):
+            for j in range(i + 1, min(i + MAX_WRAP, len(lines))):
+                if not lines[j].strip() or _LIST_ITEM.match(lines[j]):
+                    break
+                if mark in lines[j]:
+                    whole = " ".join(lines[i : j + 1])
+                    joined, last = (joined, last) if _unclosed(whole) else (whole, j)
+                    break
+        out.append(joined)
+        i = last + 1
+    return out
+
+
 def _quotes(line: str) -> list[tuple[int, int, str]]:
     """(start, end, text) of each passage long enough to be a quotation."""
     found = [(m.start(), m.end(), next(g for g in m.groups() if g is not None))
              for m in _CURLY.finditer(line)]  # fmt: skip
-    for start, end, _ in found:  # so a straight quote inside a curly one is not paired again
-        line = line[:start] + " " * (end - start) + line[end:]
-    found += [(m.start(), m.end(), m[1]) for m in _STRAIGHT.finditer(line)]
+    line = _CURLY.sub(lambda m: " " * len(m[0]), line)  # a straight quote inside is not paired
+    marks = _marks(line)
+    found += [(a, b + 1, line[a + 1 : b]) for a, b in zip(marks[::2], marks[1::2], strict=False)]
     return sorted((s, e, q.strip()) for s, e, q in found if _is_quotation(q))
 
 
@@ -152,22 +194,28 @@ def _is_quotation(text: str) -> bool:
 def extract_citations(text: str) -> list[Citation]:
     """Every distinct link in the text, with the quoted passages that sit on the same line."""
     out: dict[str, Citation] = {}
-    for line in (text or "").splitlines():
+    taken: set[tuple[str, str]] = set()
+    for line in _lines(text):
         spans = [(m.start(), m.end(), _tidy(m[0])) for m in _BARE.finditer(line)]
         for _, _, url in spans:
             out.setdefault(normalize_url(url), Citation(url))
+        starts = [s[0] for s in spans]
         for start, end, quote in _quotes(line) if spans else ():
             # a quote belongs to the link nearest to it, not to every link
-            near = min(spans, key=lambda s: max(s[0] - end, start - s[1], 0))
-            mine = out[normalize_url(near[2])].quotes
-            if quote not in mine:
-                mine.append(quote)
+            at = bisect(starts, start)
+            near = min(
+                spans[max(at - 1, 0) : at + 1], key=lambda s: max(s[0] - end, start - s[1], 0)
+            )
+            key = normalize_url(near[2])
+            if (key, quote) not in taken:
+                taken.add((key, quote))
+                out[key].quotes.append(quote)
     return list(out.values())
 
 
 def unlinked_quotes(text: str) -> int:
     """Quotations on lines without a link: nothing says which source to check them against."""
-    return sum(len(_quotes(line)) for line in (text or "").splitlines() if not _BARE.search(line))
+    return sum(len(_quotes(line)) for line in _lines(text) if not _BARE.search(line))
 
 
 # Scripts written without spaces: each character is its own token, so a match is a substring.
@@ -181,6 +229,14 @@ _DROPPED = re.compile(  # emphasis marks, escapes, apostrophes inside words, 1,0
     r"[*`\\\u00ad\u200b-\u200f\u2060\ufeff]|(?<![^\W_])_+|_+(?![^\W_])|(?<=\w)'(?=\w)"
     r"|(?<=\d),(?=\d{3}(?!\d))"
 )
+# 5*10 is not 510, and 10⁶ is not 106.
+_BETWEEN_DIGITS = re.compile(r"(?<=\d)[*`\\]+(?=\d)")
+_SUPER = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+_POWER = re.compile(r"(?<=\d)[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
+# Dropping the first half of "non-toxic" turns the meaning round.
+_TURNED = re.compile(
+    r"\b(?:non|un|in|im|dis|mis|anti|counter|never|no|not|pre|post|ex|pseudo|quasi|near|half|semi|sub)-$"
+)
 _GAP = re.compile(r"\[?(?:\.{3,}|…)\]?")
 
 
@@ -189,33 +245,68 @@ def _token() -> re.Pattern:
     marks = "".join(c for c in map(chr, range(0x300, 0xAB00)) if unicodedata.category(c)[0] == "M")
     letter = rf"(?:(?![{_UNSPACED}])[\w{marks}])"  # \w alone splits words at vowel signs
     return re.compile(
-        r"(?:(?<![\w)])[-+])?(?:\d+(?:\.\d+)*|\.\d+)"  # -5 is not 5, 2.0 is not 2
-        r"|[$€£¥₹%°±≤≥]|[<>](?=\d)"
+        r"(?:(?<![\w)])[-+])?(?:\d+(?:\.\d+)*|\.\d+)(?:\^[-+]?\d+)?"  # -5 is not 5, 2.0 is not 2
+        r"|[$€£¥₹%‰°±≤≥≠≈=×÷]|[<>](?=\d)"
         rf"|[{_UNSPACED}]"
         rf"|{letter}+(?:(?<=\d)(?:\.\d+)+|\+\+|\#)?"
     )
 
 
-def _words(text: str) -> list[str]:
+def _plain(text: str) -> str:
+    text = _POWER.sub(lambda m: "^" + m[0].translate(_SUPER), text)
     text = unicodedata.normalize("NFKC", text).casefold().replace("’", "'")
     text = text.replace("−", "-").replace("–", "-")
     # the same words, contracted or not: isn't = is not, can't = cannot = can not
     text = text.replace("cannot", "can not").replace("can't", "can not")
     text = _FOOTNOTES.sub("", _LINK_TARGET.sub("]", re.sub(r"n't\b", " not", text)))
-    return _token().findall(_DROPPED.sub("", text))
+    return _DROPPED.sub("", _BETWEEN_DIGITS.sub(" ", text))
+
+
+def _words(text: str) -> list[str]:
+    return _token().findall(_plain(text))
+
+
+class Page:
+    """The words of a page, read once however many quotes are checked against it."""
+
+    def __init__(self, body: str):
+        text, words, at = _plain(body), [], 0
+        self.turned: set[int] = set()  # where a word follows "non-" and the like
+        for m in _token().finditer(text):
+            if text[m.start() - 1 : m.start()] == "-" and _TURNED.search(
+                text, max(m.start() - 12, 0), m.start()
+            ):
+                self.turned.add(at)
+            words.append(m[0])
+            at += len(m[0]) + 1
+        self.text = f" {' '.join(words)} "
+
+    def _cut(self, at: int, words: str) -> bool:
+        """Whether the match leaves out a neighbour that changes it: non-, $ before, % after."""
+        before, after = self.text[max(at - 1, 0) : at], self.text[at + len(words) + 2 :][:1]
+        return (
+            at in self.turned
+            or (before in "$€£¥₹" and before != "" and words[0].isdigit())
+            or (after in "%‰°" and after != "" and words[-1].isdigit())
+        )
+
+    def has(self, quote: str) -> bool:
+        at = 0
+        for part in _GAP.split(quote):
+            if words := " ".join(_words(part)):
+                at = self.text.find(f" {words} ", at)
+                while at >= 0 and self._cut(at, words):
+                    at = self.text.find(f" {words} ", at + 1)
+                if at < 0:
+                    return False
+                at += len(words) + 1
+        return True
 
 
 def quote_found(quote: str, body: str) -> bool:
     """The quote's exact words sit together on the page. Case, punctuation and digit grouping do
     not count; signs, % and currency do. "..." skips text, and the parts must come in order."""
-    page, at = f" {' '.join(_words(body))} ", 0
-    for part in _GAP.split(quote):
-        if words := _words(part):
-            at = page.find(f" {' '.join(words)} ", at)
-            if at < 0:
-                return False
-            at += len(" ".join(words)) + 1
-    return True
+    return Page(body).has(quote)
 
 
 def search_hint(url: str, title: str | None = None) -> str:
@@ -287,7 +378,9 @@ class Checker:
                 return Check(c.url, "UNREACHABLE", note="file too large to check")
             if status and status not in (404, 410):  # says nothing about the page being gone
                 return Check(c.url, "UNREACHABLE", status, note=f"HTTP {status}")
-            return await self._gone(c, status, f"HTTP {status}" if status else "unreachable")
+            if not status and "WireDNSError" not in str(e):  # a reset or a TLS error: still there
+                return Check(c.url, "UNREACHABLE", note="could not connect")
+            return await self._gone(c, status, f"HTTP {status}" if status else "no such host")
         except (RequestException, TimeoutError, OSError) as e:
             note = "timed out" if isinstance(e, TimeoutError) else type(e).__name__
             return Check(c.url, "UNREACHABLE", note=note)
@@ -299,10 +392,11 @@ class Checker:
         if ctype and "html" not in ctype and not ctype.startswith("text/"):
             size = f"{len(f.content) // 1024} KB"
             check = Check(c.url, "OK", f.status, excerpt=f"({ctype}, {size})")
+            known = ctype if ctype in _KNOWN_TYPES else "not a text page"  # the site words the rest
             if quotes and "json" in ctype:  # readable text: check it like a page
                 await self._check_quotes(check, quotes, f.text)
             elif quotes:  # PDF, images, archives: say so instead of a silent pass
-                check.note = f"quote not checked: {ctype}"
+                check.note = f"quote not checked: {known}"
             return check
         text = f.text
         body, info = text, {}
@@ -328,7 +422,8 @@ class Checker:
     @staticmethod
     async def _check_quotes(check: Check, quotes: list[str], body: str) -> None:
         def missing():
-            return [q for q in quotes if not quote_found(q, body)]
+            page = Page(body)
+            return [q for q in quotes if not page.has(q)]
 
         if quotes and (bad := await asyncio.to_thread(missing)):
             check.verdict, check.missing = "QUOTE_MISSING", bad
@@ -349,6 +444,8 @@ class Checker:
         raw, looked = await self._wayback(c.url)
         if raw:
             return Check(c.url, "ARCHIVED", status, archive=readable_archive(raw), note=note)
+        if not looked and not status:  # it may be our own network that is down
+            return Check(c.url, "UNREACHABLE", note=note)
         if not looked:
             note = "; ".join(
                 n for n in (note, "archive lookup failed, a copy may still exist") if n
@@ -364,7 +461,7 @@ class Checker:
             check_url(url)  # never hand a private or internal address to a third party
         except WireBlockedError:
             return None, False
-        if _INTERNAL.search(urlsplit(url).hostname or ""):
+        if not archivable(url):  # nor one with a password or a signature in it
             return None, False
         try:
             if raw := await asyncio.wait_for(wayback_snapshot(self.pool, url), self.timeout_s):
