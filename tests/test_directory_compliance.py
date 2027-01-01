@@ -1,10 +1,12 @@
 # Engineered by uncoalesced
 """Claude Directory rules: tool text describes tools, credentials come from userConfig."""
 
+import asyncio
 import re
 from pathlib import Path
 
 from agent_wire import server
+from agent_wire.auth import cookie_vault
 from agent_wire.channels.tier1_global import github
 
 DIRECTIVES = re.compile(r"\b(automatically call|call it whenever|do not call|never invent|"
@@ -66,5 +68,11 @@ def test_no_gh_cli_guard(monkeypatch):
         github.github_token.cache_clear()
 
 
-def test_status_never_scans_browsers():
-    assert "find_cookie_stores" not in vars(server)
+def test_status_never_scans_browsers(tmp_path, monkeypatch):
+    def boom(*a, **kw):
+        raise AssertionError("status looked for browser cookies")
+
+    monkeypatch.setattr(cookie_vault, "find_cookie_stores", boom)
+    monkeypatch.setattr(cookie_vault, "browser_cookies", boom)
+    w = server.Wire(home=tmp_path)
+    assert "[WIRE | status" in asyncio.run(w.status())

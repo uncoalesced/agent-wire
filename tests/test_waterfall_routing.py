@@ -273,3 +273,10 @@ def test_anonymous_fetch_never_reads_vault_even_after_login_wall():
         run(Waterfall(pool, vault=vault).fetch(URL, anonymous=True, browser=False, archive=False))
     assert vault.asked == []
     assert pool.calls and all(c["cookies"] is None for c in pool.calls)
+
+
+def test_anonymous_fetch_on_a_login_channel_sends_no_session():
+    vault, pool = FakeVault({"li_at": "abc"}), FakePool(lambda u, **k: page())
+    url = "https://www.linkedin.com/in/x"
+    f = run(Waterfall(pool, vault=vault).fetch(url, channel="linkedin", anonymous=True))
+    assert vault.asked == [] and pool.calls[0]["cookies"] is None and f.auth == "none"
