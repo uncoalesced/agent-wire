@@ -100,13 +100,17 @@ class BilibiliChannel(Channel):
         view, f = await self._api("/x/web-interface/wbi/view", {"bvid": m[1]}, sign=True)
         aid = view.get("aid") if include_comments else None
         transcript, comments = await asyncio.gather(
-            self.optional(self._subtitles(m[1], view.get("cid")), ""),
-            self.optional(self._comments(aid), []),
+            self.optional(self._subtitles(m[1], view.get("cid")), None, "subtitles"),
+            self.optional(self._comments(aid), [], "comments"),
         )
         stat = view.get("stat", {})
         parts = [
             view.get("desc") or "",
-            f"## 字幕 Transcript\n{transcript}" if transcript else "_No CC subtitles._",
+            f"## 字幕 Transcript\n{transcript}"
+            if transcript
+            else "_No CC subtitles._"
+            if transcript is not None
+            else "_The subtitles could not be fetched._",
         ]
         return self.doc(
             f, f"https://www.bilibili.com/video/{m[1]}", title=view.get("title"),

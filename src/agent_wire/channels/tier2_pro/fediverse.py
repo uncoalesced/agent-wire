@@ -124,7 +124,11 @@ class FediverseChannel(Channel):
 
     async def _mastodon(self, url, base, status_id, include_comments):
         api = f"{base}/api/v1/statuses/{status_id}"
-        context = self.optional(self.fetch_json(f"{api}/context")) if include_comments else None
+        context = (
+            self.optional(self.fetch_json(f"{api}/context"), None, "replies")
+            if include_comments
+            else None
+        )
         if context:
             (status, f), context = await asyncio.gather(self.fetch_json(api), context)
         else:
@@ -135,11 +139,12 @@ class FediverseChannel(Channel):
             found = asyncio.to_thread(
                 parse_mastodon_context, context[0].get("descendants") or [], status_id, op
             )
-            comments = await self.optional(found, [])
+            comments = await self.optional(found, [], "replies")
+        body = await asyncio.to_thread(html_to_markdown, status.get("content") or "")
         return self.doc(
             f, url, title=f"@{op} on {urlsplit(base).hostname}", author_handle=op,
             timestamp=ts(status.get("created_at")), score=status.get("favourites_count"),
-            body=html_to_markdown(status.get("content", "")), comments=comments,
+            body=body, comments=comments,
             metadata={"boosts": status.get("reblogs_count"), "replies": status.get("replies_count")},
         )  # fmt: skip
 

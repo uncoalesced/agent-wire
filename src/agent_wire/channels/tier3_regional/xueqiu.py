@@ -59,7 +59,7 @@ class XueqiuChannel(Channel):
         )
         comments = []
         if include_comments:
-            said = self.optional(self._statuses(symbol), [])
+            said = self.optional(self._statuses(symbol), [], "comments")
             f, comments = await asyncio.gather(quoted, said)
         else:
             f = await quoted

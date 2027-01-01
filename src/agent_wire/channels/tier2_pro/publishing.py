@@ -51,7 +51,7 @@ class PublishingChannel(Channel):
             body += "\n\n_Paid post: only the free preview is public._"
         comments = []
         if include_comments and post.get("id") and post.get("comment_count"):
-            comments = await self.optional(self._comments(host, post["id"]), [])
+            comments = await self.optional(self._comments(host, post["id"]), [], "comments")
         bylines = post.get("publishedBylines") or [{}]
         return self.doc(
             f, url, title=post.get("title"), author_handle=bylines[0].get("name"),

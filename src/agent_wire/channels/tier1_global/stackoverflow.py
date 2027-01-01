@@ -63,7 +63,7 @@ class StackOverflowChannel(Channel):
                 f"{API}/questions/{qid}/answers?site={site}&filter=withbody&sort=votes&pagesize=20"
             )
             (q_data, f), (a_data, _) = await asyncio.gather(
-                asked, self.optional(answers, ({}, None))
+                asked, self.optional(answers, ({}, None), "answers")
             )
         else:
             q_data, f = await asked

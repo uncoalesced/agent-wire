@@ -230,9 +230,10 @@ class GitHubChannel(Channel):
         base, wanted = f"/repos/{owner}/{repo}", []
         is_pr, talk = "pull_request" in issue, include_comments and issue.get("comments")
         if is_pr:
-            wanted.append(self.api(f"{base}/pulls/{num}"))
+            wanted.append(self.optional(self.api(f"{base}/pulls/{num}"), ({}, None), "diff size"))
         if talk:
-            wanted.append(self.api(f"{base}/issues/{num}/comments?per_page=100"))
+            said = self.api(f"{base}/issues/{num}/comments?per_page=100")
+            wanted.append(self.optional(said, ([], None), "comments"))
         got = [data for data, _ in await asyncio.gather(*wanted)]
         if is_pr:
             pr = got[0]

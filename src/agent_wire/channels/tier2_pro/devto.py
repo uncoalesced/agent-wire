@@ -108,7 +108,7 @@ class DevToChannel(Channel):
         a, f = await self.fetch_json(f"{API}/articles/{parts[0]}/{parts[1]}")
         comments = []
         if include_comments and a.get("id"):
-            comments = await self.optional(self._thread(a["id"]), [])
+            comments = await self.optional(self._thread(a["id"]), [], "comments")
         body = a.get("body_markdown") or await asyncio.to_thread(
             html_to_markdown, a.get("body_html") or ""
         )

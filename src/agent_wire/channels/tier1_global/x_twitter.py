@@ -205,7 +205,9 @@ class XChannel(Channel):
         post = self.fetch_json(primary, mirrors=mirrors)
         replies = []
         if include_comments:  # X may refuse a guest token; the post itself still reads
-            (data, f), replies = await asyncio.gather(post, self.optional(self._replies(tid), []))
+            (data, f), replies = await asyncio.gather(
+                post, self.optional(self._replies(tid), [], "replies")
+            )
         else:
             data, f = await post
         host = urlsplit(f.requested or primary).hostname or ""

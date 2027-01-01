@@ -116,7 +116,12 @@ class ArxivChannel(Channel):
             raise WireUnsupported("arxiv: expected an /abs/, /pdf/ or /html/ paper URL")
         abstract = asyncio.create_task(self._abs(pid))
         cited = asyncio.create_task(self._citations(pid))
-        html_f = await self._html(pid)
+        try:
+            html_f = await self._html(pid)
+        except BaseException:  # cancelled: nobody will wait for these two any more
+            abstract.cancel()
+            cited.cancel()
+            raise
         # With the full text in hand, the title page and citation counts are extras.
         budget = EXPORT_BUDGET_S if html_f else None
         abs_data, abs_f = await self.optional(asyncio.wait_for(abstract, budget), ({}, None))

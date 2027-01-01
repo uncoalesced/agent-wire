@@ -40,7 +40,7 @@ class V2exChannel(Channel):
         comments = []
         if include_comments and t.get("replies"):
             got = await self.optional(
-                self.fetch_json(f"{API}/replies/show.json?topic_id={m[1]}"), ([], None)
+                self.fetch_json(f"{API}/replies/show.json?topic_id={m[1]}"), ([], None), "replies"
             )
             comments = parse_replies(got[0], op)
         return self.doc(f, url, title=t.get("title"), author_handle=op, timestamp=ts(t.get("created")),

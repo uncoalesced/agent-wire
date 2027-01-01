@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 from curl_cffi.requests.exceptions import RequestException
 from selectolax.lexbor import LexborHTMLParser
 
-from agent_wire.channels.base import Channel, WireUnsupported, ts
+from agent_wire.channels.base import Channel, WireUnsupported, on_host, ts
 from agent_wire.engine.http_pool import Fetched
 from agent_wire.engine.waterfall import WireFetchError
 from agent_wire.firewall.outbound_privacy import parse_json
@@ -205,10 +205,10 @@ class MarketsChannel(Channel):
             coin = _after("coins", segs)  # /en/coins/<id>[/historical_data...]
             token = f"crypto:{coin}" if coin else ""
         else:
-            token = _after("quote", segs) if host == "finance.yahoo.com" else ""
+            token = _after("quote", segs) if on_host(host, "finance.yahoo.com") else ""
         if not token:  # an article, a screen, a list: a page like any other
             return await self.ctx.channel("web").read(url, query=query, section=section)
-        if host == "finance.yahoo.com":
+        if on_host(host, "finance.yahoo.com"):
             (row, f), news = await asyncio.gather(self.quote(token), self._news(token))
         else:
             (row, f), news = await self.quote(token), ""

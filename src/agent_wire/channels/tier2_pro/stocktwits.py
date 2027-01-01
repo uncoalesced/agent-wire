@@ -63,7 +63,8 @@ class StockTwitsChannel(Channel):
                      for s in (data.get("symbols") or [])[:limit]]  # fmt: skip
             return self.doc(f, "https://stocktwits.com/sentiment", title="StockTwits · trending",
                             body=listing(items))  # fmt: skip
-        sym = symbol_of(target)
+        page = re.search(r"/symbol/([^/?#]+)", target)
+        sym = symbol_of(page[1] if page else target)
         data, f = await self._stream(sym)
         info = data.get("symbol") or {}
         items = [{"title": h.title, "url": h.url, "snippet": h.snippet,
