@@ -101,7 +101,7 @@ def test_arxiv_read_survives_broken_export_api(run, export):
     ctx = ctx_with({"export.arxiv.org/api/query": export,
                     "arxiv.org/html/1706.03762": fetched(_PAPER)})  # fmt: skip
     doc = run(ctx.channel("arxiv").read("https://arxiv.org/abs/1706.03762"))
-    assert "Transformers use attention." in doc.body and doc.title == "1706.03762"
+    assert "Transformers use attention." in doc.body and doc.title == "Attention"
 
 
 def test_arxiv_semantic_scholar_id_keeps_v_in_old_style_ids(run):
@@ -214,9 +214,10 @@ def test_yahoo_crumb_is_shared_and_refreshed_once_on_401(run):
 
 
 @pytest.mark.parametrize("url", ["https://finance.yahoo.com/", "https://finance.yahoo.com/quote"])
-def test_markets_url_without_symbol_is_unsupported_not_indexerror(run, url):
-    with pytest.raises(WireUnsupported):
-        run(ctx_with().channel("markets").read(url))
+def test_markets_url_without_symbol_is_read_as_a_page(run, url):
+    page = "<html><body><article><p>" + "Stocks rose today. " * 20 + "</p></article></body></html>"
+    doc = run(ctx_with({"finance.yahoo.com": page}).channel("markets").read(url))
+    assert doc.channel == "web" and "Stocks rose" in doc.body
 
 
 def test_coingecko_historical_data_url_uses_the_coin_id(run):
