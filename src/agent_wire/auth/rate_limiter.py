@@ -15,12 +15,10 @@ class RateLimiter:
         self._clock = clock or time.monotonic
         self._sleep = sleep or asyncio.sleep
         self._next: dict[str, float] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
 
     async def wait(self, domain: str) -> None:
-        lock = self._locks.setdefault(domain, asyncio.Lock())
-        async with lock:
-            delay = self._next.get(domain, 0.0) - self._clock()
-            if delay > 0:
-                await self._sleep(delay)
-            self._next[domain] = self._clock() + self.interval + random.uniform(*self.jitter)
+        now = self._clock()
+        slot = max(now, self._next.get(domain, 0.0))  # booked before sleeping, so nobody shares it
+        self._next[domain] = slot + self.interval + random.uniform(*self.jitter)
+        if slot > now:
+            await self._sleep(slot - now)
