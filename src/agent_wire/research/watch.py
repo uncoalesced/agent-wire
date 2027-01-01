@@ -27,6 +27,8 @@ async def run_watch(wire, watch: dict) -> dict:
     result, _, _ = await wire.research_result(topic, days=watch["days"],
                                               platforms=watch.get("sources"), depth="quick",
                                               store=True)  # fmt: skip
+    if result.run_id is None:  # the last run stays the one to compare with next time
+        raise WireFetchError("the research library could not be written")
     store = wire.store
     prev = watch["last_run_id"]  # not the newest run: a digest may have saved one since
     fresh = store.new_items(result.run_id, prev)[:MAX_NEW]

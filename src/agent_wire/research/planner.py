@@ -143,7 +143,7 @@ def has_term(term: str, text: str) -> bool:
     prefix; scripts without spaces match anywhere."""
     if not term.isascii():
         return term in text
-    end = "" if len(term) > 5 else r"(?:s|es|lang|\d[\w.]*)?(?!\w)"
+    end = "" if len(term) > 4 else r"(?:s|es|lang|js|db|\d[\w.]*)?(?!\w)"
     return re.search(rf"(?<!\w){re.escape(term)}{end}", text) is not None
 
 
