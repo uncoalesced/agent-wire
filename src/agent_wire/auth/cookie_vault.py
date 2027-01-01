@@ -184,7 +184,7 @@ class CookieVault:
 
 def browser_cookies(reg: str) -> dict[str, str]:
     for store in find_cookie_stores():
-        if store.kind == "firefox" and (jar := _firefox_cookies(store.path, reg)):
+        if jar := _firefox_cookies(store, reg):
             return jar
     if rookiepy is not None:
         try:

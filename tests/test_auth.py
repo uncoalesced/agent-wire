@@ -16,50 +16,18 @@ def touch(path):
     return path
 
 
-def kinds(stores):
-    return {(s.browser, s.kind) for s in stores}
+def test_firefox_stores_per_platform(tmp_path):
+    def found(platform, env=()):
+        return [p.parent.name for p in find_cookie_stores(tmp_path, platform, dict(env))]
 
-
-def test_windows_stores(tmp_path):
-    local, roaming = tmp_path / "AppData" / "Local", tmp_path / "AppData" / "Roaming"
-    touch(local / "Google/Chrome/User Data/Default/Network/Cookies")
-    touch(local / "Google/Chrome/User Data/Profile 2/Network/Cookies")
-    touch(local / "Microsoft/Edge/User Data/Default/Cookies")  # legacy location
-    touch(roaming / "Opera Software/Opera GX Stable/Network/Cookies")  # profile-less
+    roaming = tmp_path / "elsewhere"
     touch(roaming / "Mozilla/Firefox/Profiles/abc.default-release/cookies.sqlite")
-    touch(roaming / "zen/Profiles/z1.Default/cookies.sqlite")
-    touch(
-        local
-        / "Packages/TheBrowserCompany.Arc_ttt/LocalCache/Local/Arc/User Data/Default/Network/Cookies"
-    )
-    env = {"LOCALAPPDATA": str(local), "APPDATA": str(roaming)}
-    stores = find_cookie_stores(tmp_path, "win32", env)
-    assert kinds(stores) == {
-        ("chrome", "chromium"), ("edge", "chromium"), ("opera_gx", "chromium"),
-        ("firefox", "firefox"), ("zen", "firefox"), ("arc", "chromium"),
-    }  # fmt: skip
-    assert sum(s.browser == "chrome" for s in stores) == 2
-
-
-def test_linux_flatpak_and_snap(tmp_path):
-    touch(
-        tmp_path / ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser/Default/Cookies"
-    )
+    touch(tmp_path / "AppData/Roaming/zen/Profiles/z1.Default/cookies.sqlite")
     touch(tmp_path / "snap/firefox/common/.mozilla/firefox/p1.default/cookies.sqlite")
-    touch(tmp_path / ".config/chromium/Default/Cookies")
-    stores = find_cookie_stores(tmp_path, "linux", {})
-    assert kinds(stores) == {
-        ("brave", "chromium"),
-        ("firefox", "firefox"),
-        ("chromium", "chromium"),
-    }
-
-
-def test_macos_safari_and_chrome(tmp_path):
-    touch(tmp_path / "Library/Cookies/Cookies.binarycookies")
-    touch(tmp_path / "Library/Application Support/Google/Chrome/Default/Cookies")
-    stores = find_cookie_stores(tmp_path, "darwin", {})
-    assert kinds(stores) == {("safari", "safari"), ("chrome", "chromium")}
+    touch(tmp_path / "Library/Application Support/Firefox/Profiles/m1/cookies.sqlite")
+    assert found("win32", {"APPDATA": str(roaming)}) == ["abc.default-release"]
+    assert found("win32") == ["z1.Default"]
+    assert found("linux") == ["p1.default"] and found("darwin") == ["m1"]
 
 
 def test_firefox_cookies_read_only(tmp_path):
