@@ -256,10 +256,10 @@ def test_manifests_are_valid():
     assert ci.asset("SKILL.md") == (ROOT / "skills/agent-wire/SKILL.md").read_text(encoding="utf-8")
 
 
-def test_plugin_folder_matches_release():
+def test_plugin_folder_pins_one_release():
     plug = ROOT / "plugin"
     manifest = json.loads((plug / ".claude-plugin/plugin.json").read_text())
-    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    version = tomllib.loads((plug / "pyproject.toml").read_text())["project"]["version"]
     assert manifest["name"] == "agent-wire" and manifest["version"] == version
     mcp = json.loads((plug / ".mcp.json").read_text())["mcpServers"]["agent_wire"]
     assert mcp["command"] == "uvx" and mcp["args"] == [f"agent-wire-cli=={version}", "serve"]
