@@ -1,10 +1,12 @@
 """Query-aware BM25 + social-signal block ranking that packs the best blocks into a token budget."""
 
+import hashlib
 import math
 import os
 import re
 from collections import Counter
 from functools import cache
+from pathlib import Path
 
 import tiktoken
 
@@ -15,6 +17,13 @@ from agent_wire.models import WireComment
 HEADER_TOKENS = 200
 K1, B = 1.5, 0.75
 W_ACCEPTED, W_OP = 3.0, 1.5
+
+OFFLINE_ENV = "WIRE_OFFLINE"  # set by `wire selftest`: never download the token table
+# tiktoken names its cached copy after the address it came from.
+_BPE_FILE = hashlib.sha1(
+    b"https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+    usedforsecurity=False,
+).hexdigest()
 
 _WORD = re.compile(r"\w+")
 _HEADING_ONLY = re.compile(r"#{1,6}\s+[^\n]*")
@@ -45,7 +54,9 @@ class ApproxEncoding:
 def _encoding() -> "tiktoken.Encoding | ApproxEncoding":
     # tiktoken caches its BPE file in the OS temp dir by default; keep it in WIRE_HOME instead.
     cache_dir = init_wire_home() / "tiktoken"
-    os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(cache_dir))
+    cached = Path(os.environ.setdefault("TIKTOKEN_CACHE_DIR", str(cache_dir))) / _BPE_FILE
+    if os.environ.get(OFFLINE_ENV) == "1" and not cached.is_file():
+        return ApproxEncoding()
     try:
         try:
             return tiktoken.get_encoding("o200k_base")
@@ -130,21 +141,11 @@ def bm25_scores(blocks: list[str], query: str) -> list[float]:
     return scores
 
 
-def select(costs: list[int], scores: list[float], budget: int) -> list[int]:
-    """Greedy pack by score (ties keep document order); returns kept indices in document order."""
-    kept, used = [], 0
-    for i in sorted(range(len(costs)), key=lambda i: -scores[i]):
-        if used + costs[i] <= budget:
-            kept.append(i)
-            used += costs[i]
-    return sorted(kept)
-
-
 MIN_CUT = 50  # tokens: less than this of an oversized item is not worth keeping
 
 
 def _pack(costs: list[int], scores: list[float], budget: int) -> tuple[list[int], int | None, int]:
-    """Greedy pack by score, like `select`, but an item too big for the whole budget is cut to
+    """Greedy pack by score (ties keep document order), but an item too big for the whole budget is cut to
     what is left instead of dropped. Returns (kept indices, index to cut, tokens for it)."""
     kept, used = [], 0
     for i in sorted(range(len(costs)), key=lambda i: -scores[i]):
