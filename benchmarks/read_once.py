@@ -1,4 +1,4 @@
-"""One cold agent-wire read in its own process. Prints {"ms", "text"} as JSON.
+"""One cold agent-wire read in its own process. Prints {"ms", "text", "version"} as JSON.
 
 Usage: python read_once.py URL [QUESTION MAX_TOKENS]. WIRE_HOME must be a fresh folder.
 """
@@ -8,6 +8,9 @@ import json
 import sys
 import time
 
+import trafilatura  # noqa: F401 - loaded once per server, like the token table
+
+from agent_wire import __version__
 from agent_wire.compression.bm25_slicer import count_tokens
 from agent_wire.server import Wire
 
@@ -21,7 +24,9 @@ async def main() -> None:
     text = await wire.read(url, **extra)
     ms = (time.perf_counter() - start) * 1000
     await wire.close()
-    sys.stdout.buffer.write(json.dumps({"ms": round(ms), "text": text}).encode())
+    sys.stdout.buffer.write(
+        json.dumps({"ms": round(ms), "text": text, "version": __version__}).encode()
+    )
 
 
 asyncio.run(main())

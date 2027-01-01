@@ -5,6 +5,10 @@ from run import found
 
 def test_markup_and_punctuation_do_not_decide():
     assert found(["28.4 BLEU"], "achieves **28.4** [BLEU](https://x.y/z) on") == 1
+    titled = (
+        'in both [`Window`](https://x.y/W "Window") and [`Worker`](https://x.y/a_(b) "W") contexts'
+    )
+    assert found(["in both Window and Worker contexts"], titled) == 1
     assert found([("3:33", "213")], "length 3:33") == 1
     assert found(["pg"], "jpgs and pngs") == 0
 

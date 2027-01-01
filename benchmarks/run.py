@@ -28,7 +28,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like
 ASK_TOKENS = 1000
 JINA_GAP_S = 3.5  # the free endpoint allows 20 requests a minute
 _TAGS = re.compile(r"<(script|style)\b.*?</\1>|<[^>]+>", re.DOTALL | re.IGNORECASE)
-_LINK = re.compile(r"\]\([^)\s]*\)")
+_LINK = re.compile(r"\]\((?:[^()\s]|\([^()\s]*\))*(?:\s+\"[^\"]*\")?\)")  # [text](url "title")
 _WORD = re.compile(r"[^\W_]+")
 _ENC = tiktoken.get_encoding("o200k_base")
 
@@ -79,15 +79,22 @@ def jina(url: str) -> dict:
     return out
 
 
-def wire(python: str, url: str, home: Path, *ask: str) -> dict:
+def wire(version: str, python: str, url: str, home: Path, *ask: str) -> dict:
     shutil.rmtree(home, ignore_errors=True)
     home.mkdir(parents=True)
-    env = {**os.environ, "WIRE_HOME": str(home), "WIRE_SHIELD_NOTIFY": "0"}
+    env = {
+        **os.environ,
+        "WIRE_HOME": str(home),
+        "WIRE_SHIELD_NOTIFY": "0",
+        "TIKTOKEN_CACHE_DIR": str(home.parent / "tiktoken"),
+    }
     done = subprocess.run([python, str(HERE / "read_once.py"), url, *ask], env=env, check=False,
                           capture_output=True, timeout=180)  # fmt: skip
     if done.returncode:
         return {"ms": 0, "text": "", "error": done.stderr.decode(errors="replace")[-300:]}
     out = json.loads(done.stdout)
+    if out.pop("version") != version:
+        raise SystemExit(f"{python} has another agent-wire than {version}")
     out["error"] = out["text"][:200] if out["text"].startswith("[WIRE | error") else ""
     return out
 
@@ -103,7 +110,9 @@ def main() -> None:
     tools = {"plain fetch": plain, "Jina Reader": jina}
     for spec in args.wire:
         version, python = spec.split("=", 1)
-        tools[f"agent-wire {version}"] = lambda url, *ask, p=python: wire(p, url, home, *ask)
+        tools[f"agent-wire {version}"] = lambda url, *ask, v=version, p=python: wire(
+            v, p, url, home, *ask
+        )
 
     with (args.out / "results.jsonl").open("a", encoding="utf-8") as log:
         for run in range(args.runs):
