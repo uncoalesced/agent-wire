@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import re
+import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ from agent_wire.firewall.inbound_shield import shield_comments
 from agent_wire.firewall.outbound_privacy import WirePrivacyBlockError, scrub
 from agent_wire.models import WireComment, WireSearchHit
 from agent_wire.research.cluster import Cluster, cluster
-from agent_wire.research.planner import Plan, make_plan, terms
+from agent_wire.research.planner import Plan, has_term, make_plan, terms
 from agent_wire.research.scoring import RELEVANCE_FLOOR, Item, raw_engagement, score_items
 from agent_wire.verify.citations import Check, Checker, Citation
 
@@ -131,13 +132,15 @@ def _accepts_since(fn) -> bool:
 
 def mentions(item: Item, subjects: list[str]) -> list[str]:
     text = f"{item.hit.title} {item.hit.snippet}".lower()
-    return [s for s in subjects if (t := terms(s)) and all(w in text for w in t)]
+    return [s for s in subjects if (t := terms(s)) and all(has_term(w, text) for w in t)]
 
 
 class Researcher:
     def __init__(self, wire):
         self.wire = wire
         self.ctx = wire.ctx
+        self._hottest = None  # lobste.rs list, fetched once per run
+        self._hottest_lock = asyncio.Lock()
 
     # ---- collection --------------------------------------------------------------------------
     async def _search(self, source: str, query: str, plan: Plan, limit: int) -> list[WireSearchHit]:
@@ -154,14 +157,18 @@ class Researcher:
 
     async def _lobsters(self, query: str, limit: int) -> list[WireSearchHit]:
         """Lobsters search is bot-walled; its hottest JSON is open, so filter that."""
-        data, _ = await self.ctx.channel("hackernews").fetch_json("https://lobste.rs/hottest.json")
+        async with self._hottest_lock:
+            if self._hottest is None:
+                hn = self.ctx.channel("hackernews")
+                self._hottest, _ = await hn.fetch_json("https://lobste.rs/hottest.json")
+        data = self._hottest
         if not isinstance(data, list):
             raise TypeError(f"unexpected lobste.rs payload ({type(data).__name__})")
         want = set(terms(query))
         hits = []
         for s in filter(lambda x: isinstance(x, dict), data):
             text = f"{s.get('title', '')} {' '.join(s.get('tags') or [])}".lower()
-            if query and not any(w in text for w in want):
+            if query and not any(has_term(w, text) for w in want):
                 continue
             hits.append(WireSearchHit(
                 url=s.get("short_id_url") or s.get("comments_url") or "", title=s.get("title") or "",
@@ -207,18 +214,19 @@ class Researcher:
         plan = make_plan(topic, days=days, sources=sources, mode=mode, depth=depth, as_of=as_of,
                          github_user=github_user, has_x_session=has_x)  # fmt: skip
         result = ResearchResult(plan=plan)
+        rest = []  # steps that do not depend on each other once the stories are known
         if plan.mode == "discover":
             await self._discover(plan, result)
-        elif plan.mode == "person":
-            await self._person(plan, result)
-        else:
+        elif plan.mode != "person":
             await self._topic(plan, result)
-            if plan.github_user:
-                await self._person(plan, result)
+            rest.append(self._deep_read(plan, result))
+        if plan.github_user and plan.mode != "discover":
+            rest.append(self._person(plan, result))
         if library is not None and plan.topic:
-            result.library = await library.related_async(plan.topic, limit=3)
+            rest.append(self._related(library, plan, result))
         if verify_links:
-            await self._verify_links(plan, result)
+            rest.append(self._verify_links(plan, result))
+        await asyncio.gather(*rest)
         result.elapsed_ms = int((time.perf_counter() - t0) * 1000)
         return result
 
@@ -243,7 +251,12 @@ class Researcher:
         result.clusters = cluster(
             [i for i in scored if i.source not in ("polymarket", "predictasiax")]
         )
-        await self._deep_read(plan, result)
+
+    async def _related(self, library, plan: Plan, result: ResearchResult) -> None:
+        try:
+            result.library = await library.related_async(plan.topic, limit=3)
+        except sqlite3.Error as e:  # a locked library must not cost the brief
+            result.gaps["library"] = str(e)
 
     def _compare(self, plan: Plan, items: list[Item]) -> list[dict]:
         out = []
@@ -381,257 +394,31 @@ class Researcher:
 
 
 _TOPIC_STOP = frozenset(
-    ["the", "a", "an", "and", "or", "of", "for", "to", "in", "on", "with", "by", "at", "from", "is", "are", "was", "be", "it", "its", "this", "that", "how", "why", "what", "show", "ask", "hn", "new", "you", "your", "we", "our", "my", "i", "can", "will", "not", "now", "just", "over", "after", "into", "about", "more", "than", "first", "one", "two", "us", "vs", "via", "using", "use", "get", "has", "have", "make", "made", "says", "said", "year", "years", "day", "days", "week", "launches", "launched", "introducing", "announces", "released", "release", "open", "source"]
-)  # fmt: skip
-
-
+    """
+    a about after an and announces are ask at be by can day days first for from get has have hn
+    how i in into introducing is it its just launched launches made make more my new not now of
+    on one open or our over release released said says show source than that the this to two us
+    use using via vs was we week what why will with year years you your
+    """.split()  # noqa: SIM905 - a list this long is unreadable one word per line
+)
 _COMMON = frozenset(
-    [
-        "about",
-        "above",
-        "across",
-        "after",
-        "again",
-        "against",
-        "all",
-        "almost",
-        "also",
-        "always",
-        "among",
-        "another",
-        "any",
-        "anyone",
-        "anything",
-        "around",
-        "away",
-        "back",
-        "bad",
-        "because",
-        "been",
-        "before",
-        "behind",
-        "being",
-        "best",
-        "better",
-        "between",
-        "big",
-        "both",
-        "but",
-        "came",
-        "cannot",
-        "case",
-        "change",
-        "come",
-        "could",
-        "did",
-        "does",
-        "doing",
-        "done",
-        "down",
-        "during",
-        "each",
-        "early",
-        "even",
-        "ever",
-        "every",
-        "few",
-        "find",
-        "for",
-        "found",
-        "free",
-        "from",
-        "full",
-        "gets",
-        "give",
-        "given",
-        "going",
-        "gone",
-        "good",
-        "great",
-        "had",
-        "half",
-        "hand",
-        "hard",
-        "has",
-        "have",
-        "help",
-        "her",
-        "here",
-        "high",
-        "him",
-        "his",
-        "home",
-        "how",
-        "however",
-        "into",
-        "its",
-        "itself",
-        "just",
-        "keep",
-        "kind",
-        "know",
-        "large",
-        "last",
-        "later",
-        "least",
-        "less",
-        "let",
-        "life",
-        "like",
-        "little",
-        "long",
-        "look",
-        "lost",
-        "made",
-        "make",
-        "making",
-        "many",
-        "may",
-        "maybe",
-        "might",
-        "more",
-        "most",
-        "much",
-        "must",
-        "need",
-        "never",
-        "next",
-        "nice",
-        "nothing",
-        "now",
-        "off",
-        "often",
-        "old",
-        "once",
-        "only",
-        "other",
-        "our",
-        "out",
-        "over",
-        "own",
-        "part",
-        "people",
-        "place",
-        "point",
-        "put",
-        "real",
-        "really",
-        "right",
-        "run",
-        "said",
-        "same",
-        "say",
-        "see",
-        "seems",
-        "should",
-        "show",
-        "side",
-        "since",
-        "small",
-        "some",
-        "something",
-        "still",
-        "such",
-        "sure",
-        "take",
-        "than",
-        "that",
-        "the",
-        "their",
-        "them",
-        "then",
-        "there",
-        "these",
-        "they",
-        "thing",
-        "things",
-        "think",
-        "this",
-        "those",
-        "though",
-        "through",
-        "time",
-        "today",
-        "together",
-        "too",
-        "took",
-        "top",
-        "toward",
-        "try",
-        "two",
-        "under",
-        "until",
-        "upon",
-        "use",
-        "used",
-        "very",
-        "want",
-        "was",
-        "way",
-        "ways",
-        "well",
-        "went",
-        "were",
-        "what",
-        "when",
-        "where",
-        "whether",
-        "which",
-        "while",
-        "who",
-        "whole",
-        "why",
-        "will",
-        "with",
-        "within",
-        "without",
-        "work",
-        "works",
-        "world",
-        "would",
-        "wrong",
-        "year",
-        "years",
-        "yet",
-        "you",
-        "your",
-        "why",
-        "what's",
-        "it's",
-        "i'm",
-        "don't",
-        "doesn't",
-        "can't",
-        "won't",
-        "isn't",
-        "vs",
-        "via",
-        "new",
-        "now",
-        "how",
-        "ask",
-        "show",
-        "tell",
-        "hn",
-        "launch",
-        "launches",
-        "launched",
-        "introducing",
-        "announces",
-        "released",
-        "release",
-        "open",
-        "source",
-        "state",
-        "data",
-        "says",
-        "first",
-        "one",
-        "report",
-        "reports",
-        "amid",
-        "series",
-    ]
+    """
+    about above across after again against all almost also always amid among announces another
+    any anyone anything around ask away back bad because been before behind being best better
+    between big both but came can't cannot case change come could data did does doesn't doing
+    don't done down during each early even ever every few find first for found free from full
+    gets give given going gone good great had half hand hard has have help her here high him his
+    hn home how however i'm into introducing isn't it's its itself just keep kind know large
+    last later launch launched launches least less let life like little long look lost made make
+    making many may maybe might more most much must need never new next nice nothing now off
+    often old once one only open other our out over own part people place point put real really
+    release released report reports right run said same say says see seems series should show
+    side since small some something source state still such sure take tell than that the their
+    them then there these they thing things think this those though through time today together
+    too took top toward try two under until upon use used very via vs want was way ways well
+    went were what what's when where whether which while who whole why will with within without
+    won't work works world would wrong year years yet you your
+    """.split()  # noqa: SIM905 - a list this long is unreadable one word per line
 )
 
 
