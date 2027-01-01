@@ -1,6 +1,6 @@
 import asyncio
+import json
 
-import orjson
 import pytest
 
 from agent_wire.cache.sqlite_ledger import Ledger
@@ -122,7 +122,7 @@ def test_wayback_fallback_on_404():
 
     def handler(url, **k):
         if "archive.org/wayback/available" in url:
-            return page(body=orjson.dumps(snap), ctype="application/json", url=url)
+            return page(body=json.dumps(snap).encode(), ctype="application/json", url=url)
         if url.startswith("https://web.archive.org/web/20240101000000id_/"):
             return page(url=url)
         return page(404, b"not found")

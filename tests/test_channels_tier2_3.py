@@ -1,4 +1,5 @@
-import orjson
+import json
+
 import pytest
 from conftest import FakePool, FakeWaterfall, fetched
 
@@ -250,7 +251,7 @@ def test_linkedin_public_post_and_login_wall():
           "author": {"name": "Ann"}, "comment": [{"text": "congrats", "author": {"name": "Bob"}}],
           "interactionStatistic": [{"interactionType": "http://schema.org/LikeAction", "userInteractionCount": 42}]}  # fmt: skip
     page = linkedin.parse_public_page(
-        f'<script type="application/ld+json">{orjson.dumps(ld).decode()}</script>'
+        f'<script type="application/ld+json">{json.dumps(ld)}</script>'
     )
     assert page["author_handle"] == "Ann" and page["comments"][0].body == "congrats"
     assert page["metadata"]["LikeAction"] == 42
@@ -523,7 +524,7 @@ def test_zhihu_read_honours_include_comments(run):
     state = {"initialState": {"entities": {
         "questions": {"1": {"title": "Q?", "detail": "<p>d</p>"}},
         "answers": {"10": {"id": 10, "content": "<p>A1</p>"}}}}}  # fmt: skip
-    page = f'<script id="js-initialData" type="text/json">{orjson.dumps(state).decode()}</script>'
+    page = f'<script id="js-initialData" type="text/json">{json.dumps(state)}</script>'
     ctx = ctx_with({"zhihu.com": page})
     doc = run(ctx.channel("zhihu").read("https://www.zhihu.com/question/1", include_comments=False))
     assert doc.title == "Q?" and doc.comments == []
@@ -558,9 +559,7 @@ def test_xiaoyuzhou_episode(run, monkeypatch):
     nd = {"props": {"pageProps": {"episode": {"title": "第1期", "shownotes": "<p>本期聊</p>", "duration": 3600,
                                               "enclosure": {"url": "https://media.xyzcdn.net/a.m4a"},
                                               "podcast": {"title": "播客"}}}}}  # fmt: skip
-    page = (
-        f'<script id="__NEXT_DATA__" type="application/json">{orjson.dumps(nd).decode()}</script>'
-    )
+    page = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(nd)}</script>'
     ctx = ctx_with({"xiaoyuzhoufm.com/episode": fetched(page)})
     doc = run(ctx.channel("xiaoyuzhou").read("https://www.xiaoyuzhoufm.com/episode/abc"))
     assert (
