@@ -5,8 +5,6 @@ import re
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
-import trafilatura
-
 from agent_wire.channels.base import Channel, WireUnsupported, html_to_markdown, on_host, ts
 from agent_wire.compression.anchor_slicer import parse_line_anchor, slice_lines, slice_section
 from agent_wire.firewall.inbound_shield import clean_html
@@ -45,6 +43,8 @@ def _real_date(date: str | None, html: str) -> str | None:
 
 
 def extract_article(html: str) -> tuple[str, dict]:
+    import trafilatura  # on first use: it takes longer to load than the rest of agent-wire
+
     cleaned = clean_html(html)
     body = trafilatura.extract(
         cleaned,
