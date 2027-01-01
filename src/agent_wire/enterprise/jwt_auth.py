@@ -5,11 +5,12 @@ public key can never be replayed as a secret), then `iss`, `aud`, `exp` (require
 Scopes come from the `scope` (space separated) or `scp` (list) claim; a scope of `wire:*` or a tool
 name such as `wire_read` allows that tool. A token with no scope claim is not restricted by scope.
 
-shortcut: the JWKS is fetched synchronously inside the request that needs it (at most once a minute,
-cached five); move it to a background task if an issuer is slow.
+The JWKS is fetched inside the request that needs it, at most once a minute, and cached for five.
+BearerAuth runs this on a worker thread, so a slow issuer delays new callers only.
 """
 
 import json
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -50,8 +51,13 @@ class _Keys:
         self.uri, self.file, self.clock = jwks_uri, jwks_file, clock
         self._set: KeySet | None = None
         self._at = self._tried = float("-inf")
+        self._lock = threading.Lock()
 
     def get(self, force: bool = False) -> KeySet | None:
+        with self._lock:  # callers that arrive during the first fetch wait for its keys
+            return self._get(force)
+
+    def _get(self, force: bool) -> KeySet | None:
         now = self.clock()
         stale = self._set is None or now - self._at > CACHE_S
         if (stale or force) and now - self._tried >= (0 if self.file else REFRESH_GAP_S):
@@ -69,7 +75,9 @@ def _scopes(claims: dict) -> frozenset[str] | None:
     for name in ("scope", "scp"):
         if name in claims:
             value = claims[name]
+            # Any other type names no tool, so the token is allowed none.
             parts = value.split() if isinstance(value, str) else value
+            parts = parts if isinstance(parts, list) else []
             return frozenset(p for p in parts if isinstance(p, str))
     return None
 
