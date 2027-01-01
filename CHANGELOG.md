@@ -43,6 +43,7 @@ A full audit of the code, and the fixes for what it found. Several affect securi
 - **Long-lived files.** `cache.db` keeps 500 sites and `alerts.db` 180 days.
 - **Podcasts.** Audio up to 200 MB is accepted, and the show notes survive a failed transcription.
 - **Captions.** Rolling captions no longer lose letters.
+- **First start.** Two clients starting agent-wire at the same moment on a new install no longer crash one of them (`database is locked`).
 - **`wire selftest`** passes on a brand-new install, and `--only live` without `--live` is an error.
 
 ### Faster
