@@ -39,8 +39,10 @@ class V2exChannel(Channel):
         op = (t.get("member") or {}).get("username")
         comments = []
         if include_comments and t.get("replies"):
-            replies, _ = await self.fetch_json(f"{API}/replies/show.json?topic_id={m[1]}")
-            comments = parse_replies(replies, op)
+            got = await self.optional(
+                self.fetch_json(f"{API}/replies/show.json?topic_id={m[1]}"), ([], None)
+            )
+            comments = parse_replies(got[0], op)
         return self.doc(f, url, title=t.get("title"), author_handle=op, timestamp=ts(t.get("created")),
                         body=t.get("content") or "", comments=comments,
                         metadata={"node": (t.get("node") or {}).get("title"), "replies": t.get("replies")})  # fmt: skip
@@ -48,7 +50,7 @@ class V2exChannel(Channel):
     async def feed(self, target, *, sort="hot", limit=10):
         t = target.strip().lower() or "hot"
         path = {"hot": "topics/hot.json", "latest": "topics/latest.json"}.get(
-            t, f"topics/show.json?node_name={t}"
+            t, f"topics/show.json?node_name={quote(t, safe='')}"
         )
         topics, f = await self.fetch_json(f"{API}/{path}")
         return self.doc(
