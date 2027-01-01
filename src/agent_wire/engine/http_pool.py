@@ -1,37 +1,52 @@
 """Persistent curl_cffi connection pool with browser TLS / HTTP2 fingerprints."""
 
+import asyncio
+import ipaddress
 import os
+import re
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from email.message import Message
-from urllib.parse import urljoin, urlsplit
+from http.cookiejar import CookieJar
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
+from curl_cffi.requests.exceptions import Timeout
 
 from agent_wire import __version__
 from agent_wire.engine.errors import WireFetchError
 from agent_wire.firewall.outbound_privacy import check_request, loads
-from agent_wire.firewall.ssrf_guard import check_resolved
+from agent_wire.firewall.ssrf_guard import ascii_url, check_resolved
 
 DEFAULT_TIMEOUT = 12  # a stalled stage should fail fast and let the waterfall escalate
+OVERALL_FACTOR = 4  # a whole request, redirects and body included, gets this many timeouts
 USER_AGENT = f"agent-wire/{__version__} (+https://github.com/uncoalesced/agent-wire)"
 MAX_REDIRECTS = 8
 MAX_COOKIE_REDIRECTS = 5
+MAX_WARM_HOSTS = 32  # connections kept open per pool
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 MAX_BODY_ENV = "WIRE_MAX_BODY_MB"
 DEFAULT_MAX_BODY_MB = 20
 _AUTH_HEADERS = frozenset({"authorization", "x-api-key"})
-_TWO_LEVEL_TLDS = frozenset(
-    {"co.uk", "org.uk", "ac.uk", "com.au", "co.in", "co.jp", "com.cn", "com.br", "co.kr", "com.tw"}
+_MEDIA_TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,99}")
+_SECOND_LEVEL = frozenset(
+    {"co", "com", "org", "net", "ac", "gov", "edu", "or", "ne", "go", "gob", "gouv"}
 )
 
 
 def registrable_domain(host: str | None) -> str:
-    # shortcut: tiny 2-level TLD list instead of the Public Suffix List; upgrade if mis-grouping shows up.
-    labels = (host or "").lower().rstrip(".").split(".")
-    n = 3 if ".".join(labels[-2:]) in _TWO_LEVEL_TLDS else 2
-    return ".".join(labels[-n:])
+    """The site a host belongs to: cookies, tokens and routes are shared inside it, never across."""
+    # shortcut: "co.uk"-style suffixes by pattern instead of the Public Suffix List, so customers of
+    # a shared host (github.io, vercel.app) group together; upgrade if logins there are needed.
+    name = (host or "").lower().rstrip(".")
+    try:
+        return str(ipaddress.ip_address(name))  # an address is its own site
+    except ValueError:
+        labels = name.split(".")
+    country_suffix = len(labels[-1]) == 2 and labels[-2:-1] and labels[-2] in _SECOND_LEVEL
+    return ".".join(labels[-3 if country_suffix else -2 :])
 
 
 def max_body_bytes() -> int:
@@ -56,6 +71,7 @@ class Fetched:
     requested: str = ""
     stage: int = 1
     auth: str = "none"
+    blocked: bool | None = None  # the waterfall's challenge verdict, so a page is parsed once
 
     @property
     def ok(self) -> bool:
@@ -63,7 +79,10 @@ class Fetched:
 
     @property
     def content_type(self) -> str:
-        return self.headers.get("content-type", "").split(";")[0].strip().lower()
+        """`type/subtype`, or "" when none was sent. Error lines quote it outside the untrusted
+        block, so free text a server puts there is never passed on."""
+        sent = self.headers.get("content-type", "").split(";")[0].strip().lower()
+        return sent if not sent or _MEDIA_TYPE.fullmatch(sent) else "application/octet-stream"
 
     @property
     def text(self) -> str:
@@ -79,26 +98,85 @@ class Fetched:
         return loads(self.content)
 
 
-class HttpPool:
-    """One warm AsyncSession per fingerprint for anonymous traffic.
+def _secured(url: str) -> str:
+    """https for a request that carries a credential; a site without it fails instead of leaking."""
+    parts = urlsplit(url)
+    if parts.scheme.lower() != "http":
+        return url
+    return urlunsplit(parts._replace(scheme="https", netloc=parts.netloc.removesuffix(":80")))
 
-    Cookie-bearing requests get a throwaway session so the user's session cookies (and anything
-    the site sets in reply) never end up in the shared anonymous cookie jars.
+
+def _has_auth(headers: dict[str, str] | None) -> bool:
+    return any(k.lower() in _AUTH_HEADERS for k in headers or {})
+
+
+class _Warm:
+    """One open session to one host, pinned to addresses the SSRF guard checked."""
+
+    def __init__(self, session: AsyncSession, ips: frozenset[str]):
+        self.session, self.ips = session, ips
+        self.busy = 0
+        self.retired = False
+
+
+class HttpPool:
+    """Warm sessions for anonymous traffic: one per fingerprint and host, sharing a cookie jar per
+    fingerprint (sites that set a cookie on a first visit expect it on the next).
+
+    Requests with the user's cookies get a throwaway jar, so session cookies (and anything the site
+    sets in reply) never end up in the shared anonymous jars.
     """
 
     def __init__(self, timeout: float = DEFAULT_TIMEOUT):
         self.timeout = timeout
         self._sessions: dict[str | None, AsyncSession] = {}
+        self._jars: dict[str | None, CookieJar] = {}
+        self._warm: OrderedDict[tuple, _Warm] = OrderedDict()
 
     def _session(self, impersonate: str | None) -> AsyncSession:
         if impersonate not in self._sessions:
-            self._sessions[impersonate] = AsyncSession(impersonate=impersonate)
+            self._sessions[impersonate] = _open(impersonate, self._jar(impersonate))
         return self._sessions[impersonate]
 
+    def _jar(self, impersonate: str | None) -> CookieJar:
+        return self._jars.setdefault(impersonate, CookieJar())
+
     async def close(self) -> None:
-        for s in self._sessions.values():
+        for s in (*self._sessions.values(), *(w.session for w in self._warm.values())):
             await s.close()
         self._sessions.clear()
+        self._warm.clear()
+
+    @asynccontextmanager
+    async def _lease(self, impersonate: str | None, pin: str | None):
+        """A session for one hop. A warm one is reused while its host still resolves to an address
+        it was pinned to; no session is closed while another request is using it."""
+        if not pin:
+            yield self._session(impersonate)
+            return
+        host, port, addresses = pin.split(":", 2)
+        ips, key = frozenset(addresses.split(",")), (impersonate, host, port)
+        warm = self._warm.get(key)
+        if warm is None or not warm.ips & ips:
+            if warm is not None:
+                await self._retire(key)
+            warm = self._warm[key] = _Warm(_open(impersonate, self._jar(impersonate), pin), ips)
+        self._warm.move_to_end(key)
+        warm.busy += 1
+        try:
+            for old in list(self._warm)[: max(len(self._warm) - MAX_WARM_HOSTS, 0)]:
+                await self._retire(old)
+            yield warm.session
+        finally:
+            warm.busy -= 1
+            if warm.retired and not warm.busy:
+                await warm.session.close()
+
+    async def _retire(self, key: tuple) -> None:
+        if (warm := self._warm.pop(key, None)) is not None:
+            warm.retired = True
+            if not warm.busy:
+                await warm.session.close()
 
     async def get(
         self,
@@ -106,6 +184,7 @@ class HttpPool:
         *,
         headers: dict[str, str] | None = None,
         cookies: dict[str, str] | None = None,
+        clearance: str | None = None,
         impersonate: str | None = "chrome",
         params: dict | None = None,
         timeout: float | None = None,
@@ -114,83 +193,113 @@ class HttpPool:
         data: dict | None = None,
         multipart=None,
         allow_private: bool = False,
+        follow: bool = True,
+        max_bytes: int | None = None,
     ) -> Fetched:
-        """`allow_private` is only for endpoints the user configured (SearXNG, webhooks)."""
+        """`allow_private` is only for endpoints the user configured (SearXNG, webhooks).
+        `clearance` is a site's anti-bot cookie: sent to that site only, and not a login."""
         check_request(method, url, authenticated=bool(cookies))
         hdrs = dict(headers or {})
         if impersonate is None:
             hdrs.setdefault("User-Agent", USER_AGENT)
+        timeout = timeout or self.timeout
         kwargs = {
             "headers": hdrs,
             "params": params,
             "json": json_body,
             "data": data,
             "multipart": multipart,
-            "timeout": timeout or self.timeout,
+            "timeout": timeout,
         }
-        if not cookies:
-            return await _follow(self._session(impersonate), method, url, kwargs, cookies=None,
-                                 allow_private=allow_private, impersonate=impersonate)  # fmt: skip
-        async with AsyncSession(impersonate=impersonate) as s:
-            return await _follow(s, method, url, kwargs, cookies=cookies,
-                                 allow_private=allow_private, impersonate=impersonate)  # fmt: skip
+        lease = self._lease
+        if cookies or clearance:
+            jar = CookieJar()
+
+            @asynccontextmanager
+            async def lease(impersonate, pin):
+                async with _open(impersonate, jar, pin) as s:
+                    yield s
+
+        try:
+            async with asyncio.timeout(timeout * OVERALL_FACTOR):
+                return await _follow(
+                    lease, impersonate, method, url, kwargs, cookies=cookies, clearance=clearance,
+                    allow_private=allow_private, hops=None if follow else 0,
+                    cap=max_bytes or max_body_bytes())  # fmt: skip
+        except TimeoutError:
+            raise Timeout(f"{url}: no complete answer in {timeout * OVERALL_FACTOR:g}s") from None
 
 
-@asynccontextmanager
-async def _for_hop(session, impersonate, pin):
-    """The shared session, or a throwaway one whose connection is pinned to the checked IPs."""
-    if not pin:
-        yield session
-        return
-    async with AsyncSession(impersonate=impersonate) as s:
+def _open(impersonate: str | None, jar: CookieJar, pin: str | None = None) -> AsyncSession:
+    s = AsyncSession(impersonate=impersonate)
+    s.cookies = jar  # a CookieJar is kept by reference, so sessions given the same one share it
+    if pin:
         s.curl_options = {CurlOpt.RESOLVE: [pin]}
-        yield s
+    return s
 
 
-async def _read(r) -> bytes:
+async def _abort(r) -> None:
+    """Drop a response now. Its aclose() would wait for the server to finish sending."""
+    if (task := getattr(r, "astream_task", None)) is not None:
+        r.quit_now.set()
+        task.cancel()
+        await asyncio.wait([task])
+    elif hasattr(r, "aclose"):
+        await r.aclose()
+
+
+async def _read(r, cap: int) -> bytes:
     """The body, stopping (and erroring) once it passes the size cap; decoded bytes are counted."""
-    cap = max_body_bytes()
     too_big = WireFetchError(f"{r.url}: response larger than {cap >> 20} MB ({MAX_BODY_ENV})")
-    declared = r.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > cap and not r.headers.get("content-encoding"):
-        raise too_big
     if not hasattr(r, "aiter_content"):
         if len(r.content) > cap:
             raise too_big
         return r.content
     chunks, size = [], 0
     try:
+        declared = r.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > cap and not r.headers.get("content-encoding"):
+            raise too_big
         async for chunk in r.aiter_content():
             size += len(chunk)
             if size > cap:
                 raise too_big
             chunks.append(chunk)
-    finally:
-        await r.aclose()
+    except BaseException:
+        await _abort(r)
+        raise
     return b"".join(chunks)
 
 
-async def _follow(session, method, url, kwargs, *, cookies, allow_private,
-                  impersonate=None) -> Fetched:  # fmt: skip
+async def _follow(lease, impersonate, method, url, kwargs, *, cookies, clearance, allow_private,
+                  hops, cap) -> Fetched:  # fmt: skip
     """Follow redirects by hand so every hop is re-checked by the SSRF guard and, with cookies,
     by the privacy jail; cookies never follow a redirect onto another site or down to http, and
     credentials headers never leave the site they were meant for. Each hop connects to the
-    addresses the guard just checked."""
-    current, hops = url, MAX_COOKIE_REDIRECTS if cookies else MAX_REDIRECTS
+    addresses the guard just checked, over https when it carries a credential."""
+    if hops is None:
+        hops = MAX_COOKIE_REDIRECTS if cookies else MAX_REDIRECTS
+    site = registrable_domain(urlsplit(url).hostname)
+    current = url
     for hop in range(hops + 1):
+        if not allow_private and (cookies or _has_auth(kwargs["headers"])):
+            current = _secured(current)
         pin = None if allow_private else await check_resolved(current)
-        async with _for_hop(session, impersonate, pin) as s:
-            r = await s.request(method, current, cookies=cookies, allow_redirects=False,
+        current = ascii_url(current)
+        jar = dict(cookies or {})
+        if clearance and registrable_domain(urlsplit(current).hostname) == site:
+            jar["cf_clearance"] = clearance
+        async with lease(impersonate, pin) as s:
+            r = await s.request(method, current, cookies=jar or None, allow_redirects=False,
                                 stream=True, **kwargs)  # fmt: skip
             location = r.headers.get("location")
             if r.status_code not in REDIRECTS or not location or hop == hops:
-                return _wrap(r, url, await _read(r))
-            if hasattr(r, "aclose"):
-                await r.aclose()
+                return _wrap(r, url, await _read(r, cap))
+            await _abort(r)
         nxt = urljoin(current, location)
         here, there = urlsplit(current), urlsplit(nxt)
         if cookies:
-            if registrable_domain(there.hostname) != registrable_domain(urlsplit(url).hostname):
+            if registrable_domain(there.hostname) != site:
                 return _wrap(r, url, b"")  # cross-site redirect: stop rather than leak cookies
             if here.scheme == "https" and there.scheme == "http":
                 return _wrap(r, url, b"")  # never put session cookies on a plaintext hop
