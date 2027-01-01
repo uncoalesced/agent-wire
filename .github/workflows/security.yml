@@ -32,14 +32,10 @@ jobs:
       - name: pip-audit
         run: uvx pip-audit==2.10.1 -r requirements-audit.txt --progress-spinner off --desc
       # The plugin pins the published release, so a fix reaches this lockfile one release later.
-      # orjson (PYSEC-2026-4403..4406) has no patched version; 0.2.6 dropped it. Remove these
-      # ignores when the plugin is re-pinned to 0.2.6.
       - name: pip-audit (plugin lockfile)
         run: |
           uv export --frozen --no-hashes --no-emit-project --directory plugin -o requirements-plugin.txt
-          uvx pip-audit==2.10.1 -r plugin/requirements-plugin.txt --progress-spinner off --desc \
-            --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 \
-            --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+          uvx pip-audit==2.10.1 -r plugin/requirements-plugin.txt --progress-spinner off --desc
 
   # Python security lint: medium severity and up fails the job.
   bandit:

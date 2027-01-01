@@ -12,7 +12,7 @@ Install it in Claude Code:
 /plugin install agent-wire --marketplace uncoalesced/agent-wire
 ```
 
-This folder is the Claude plugin. It starts the server with `uvx agent-wire-cli==0.2.5 serve`, the exact release published on PyPI from [github.com/uncoalesced/agent-wire](https://github.com/uncoalesced/agent-wire). Every setting the plugin asks for when you enable it is optional, and each one names the site that receives it.
+This folder is the Claude plugin. It starts the server with `uvx agent-wire-cli==0.2.6 serve`, the exact release published on PyPI from [github.com/uncoalesced/agent-wire](https://github.com/uncoalesced/agent-wire). Every setting the plugin asks for when you enable it is optional, and each one names the site that receives it.
 
 - Documentation: [DOCUMENTATION.md](https://github.com/uncoalesced/agent-wire/blob/main/DOCUMENTATION.md)
 - Privacy Policy: [PRIVACY.md](https://github.com/uncoalesced/agent-wire/blob/main/PRIVACY.md)

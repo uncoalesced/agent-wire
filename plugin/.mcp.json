@@ -2,7 +2,7 @@
   "mcpServers": {
     "agent_wire": {
       "command": "uvx",
-      "args": ["agent-wire-cli==0.2.5", "serve"],
+      "args": ["agent-wire-cli==0.2.6", "serve"],
       "env": {
         "WIRE_NO_GH_CLI": "1",
         "GITHUB_TOKEN": "${user_config.github_token}",
