@@ -120,6 +120,12 @@ def set_url_policy(gate) -> None:
     _url_policy = gate
 
 
+def check_policy(url: str) -> None:
+    """The operator's gate alone, for endpoints the user configured, which may be private."""
+    if _url_policy is not None:
+        _url_policy(ascii_url(url))
+
+
 def check_url(url: str) -> None:
     """Raise WireBlockedError for a non-http(s) URL or a host that is plainly private. No DNS."""
     try:
