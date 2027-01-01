@@ -227,13 +227,20 @@ class GitHubChannel(Channel):
             "labels": ", ".join(lb["name"] for lb in issue.get("labels", [])) or None,
             "comments": issue.get("comments"),
         }
-        if "pull_request" in issue:
-            pr, _ = await self.api(f"/repos/{owner}/{repo}/pulls/{num}")
+        base, wanted = f"/repos/{owner}/{repo}", []
+        is_pr, talk = "pull_request" in issue, include_comments and issue.get("comments")
+        if is_pr:
+            wanted.append(self.api(f"{base}/pulls/{num}"))
+        if talk:
+            wanted.append(self.api(f"{base}/issues/{num}/comments?per_page=100"))
+        got = [data for data, _ in await asyncio.gather(*wanted)]
+        if is_pr:
+            pr = got[0]
             meta.update(merged=pr.get("merged"), additions=pr.get("additions"),
                         deletions=pr.get("deletions"), files=pr.get("changed_files"))  # fmt: skip
         comments = []
-        if include_comments and issue.get("comments"):
-            raw, _ = await self.api(f"/repos/{owner}/{repo}/issues/{num}/comments?per_page=100")
+        if talk:
+            raw = got[-1]
             author = (issue.get("user") or {}).get("login")
             comments = [
                 WireComment(
@@ -299,10 +306,12 @@ class GitHubChannel(Channel):
         order = "&sort=stars" if sort in ("top", "stars") else ""
         if since:  # research window: repos active lately plus issues/discussions opened lately
             day = since.date().isoformat()
-            repos, _ = await self.api(f"/search/repositories?q={quote(query)}+pushed:>{day}"
-                                      f"&per_page={limit}&sort=stars")  # fmt: skip
-            issues, _ = await self.api(f"/search/issues?q={quote(query)}+created:>{day}"
-                                       f"&per_page={limit}&sort=comments")  # fmt: skip
+            (repos, _), (issues, _) = await asyncio.gather(
+                self.api(f"/search/repositories?q={quote(query)}+pushed:>{day}"
+                         f"&per_page={limit}&sort=stars"),
+                self.optional(self.api(f"/search/issues?q={quote(query)}+created:>{day}"
+                                       f"&per_page={limit}&sort=comments"), ({}, None)),
+            )  # fmt: skip
             return [_repo_hit(r) for r in repos.get("items", [])[:limit]] + [
                 _issue_hit(i) for i in issues.get("items", [])[:limit]
             ]
@@ -315,8 +324,10 @@ class GitHubChannel(Channel):
         if not valid_login(user):
             raise ValueError(f"not a GitHub user name: {user!r}")
         q = f"author:{user}+type:pr" + (f"+created:>{since.date().isoformat()}" if since else "")
-        prs, f = await self.api(f"/search/issues?q={q}&per_page=30&sort=created")
-        repos, _ = await self.api(f"/users/{user}/repos?sort=pushed&per_page=30")
+        (prs, f), (repos, _) = await asyncio.gather(
+            self.api(f"/search/issues?q={q}&per_page=30&sort=created"),
+            self.api(f"/users/{user}/repos?sort=pushed&per_page=30"),
+        )
         merged = sum(
             1 for p in prs.get("items", []) if (p.get("pull_request") or {}).get("merged_at")
         )
