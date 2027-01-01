@@ -374,3 +374,22 @@ def test_regional_yahoo_and_stocktwits_addresses(make_ctx):
     with pytest.raises(RuntimeError):
         run(twits.feed("https://stocktwits.com/symbol/NVDA"))
     assert asked == ["AAPL", "NVDA"] and w
+
+
+def test_private_address_at_the_end_of_a_sentence_is_redacted():
+    from agent_wire.firewall.outbound_privacy import scrub
+
+    assert scrub("The router is 192.168.1.20.") == "The router is [PRIVATE_IP]."
+    assert scrub("It is 10.0.0.5. Then reboot") == "It is [PRIVATE_IP]. Then reboot"
+    assert scrub("from fd00::12: refused") == "from [PRIVATE_IP]: refused"
+    for kept in ("version 10.0.0.5.7", "10.0.0.5.example.com", "std::vector: x", "at 12:30: lunch"):
+        assert scrub(kept) == kept
+
+
+def test_policy_and_audit_cover_endpoints_the_user_configured(monkeypatch):
+    def gate(url):
+        raise WireBlockedError(f"{url}: blocked by policy")
+
+    monkeypatch.setattr(ssrf_guard, "_url_policy", gate)
+    with pytest.raises(WireBlockedError, match="blocked by policy"):
+        asyncio.run(HttpPool().get("http://127.0.0.1:9/search?q=x", allow_private=True))
