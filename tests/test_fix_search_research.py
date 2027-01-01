@@ -63,6 +63,8 @@ def test_no_hits_and_one_engine_down_are_ordinary(tmp_path):
     lite = "<a class='result-link' href='https://b.example/y'>B</a>"
     rts = {"html.duckduckgo": gone(403), "lite.duckduckgo": page(lite), "brave.com": gone(429)}
     assert [h.url for h in search(tmp_path, rts)] == ["https://b.example/y"]
+    with pytest.raises(WireFetchError, match="not every search engine answered.*ddg"):
+        search(tmp_path, {"duckduckgo.com": gone(403), "brave.com": page(EMPTY)})
 
 
 def test_malformed_hit_url_does_not_raise():
