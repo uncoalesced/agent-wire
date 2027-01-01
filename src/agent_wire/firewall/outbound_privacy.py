@@ -182,10 +182,12 @@ def _is_private_ip(s: str) -> bool:
 def _ip_repl(m: re.Match) -> str:
     s, text = m[0], m.string
     before = text[m.start() - 1] if m.start() else " "
-    after = text[m.end()] if m.end() < len(text) else " "
-    if before.isalnum() or before in "._" or after.isalnum() or after in "._":
+    after = text[m.end() : m.end() + 2] + "  "
+    dotted = after[0] == "." and (after[1].isalnum() or after[1] in "._")
+    if before.isalnum() or before in "._" or after[0].isalnum() or after[0] == "_" or dotted:
         return s  # part of a longer token: std::vector, 1.2.3.4.5
-    return "[PRIVATE_IP]" if _is_private_ip(s) else s
+    colon = ":" if s.endswith(":") and not s.endswith("::") else ""  # "fd00::1: refused"
+    return f"[PRIVATE_IP]{colon}" if _is_private_ip(s.removesuffix(colon)) else s
 
 
 def chunks(text: str, size: int):
