@@ -64,8 +64,8 @@ def parse_ddg_lite(html: str) -> list[WireSearchHit]:
 def parse_brave(html: str) -> list[WireSearchHit]:
     hits = []
     for res in LexborHTMLParser(html).css('div.snippet[data-type="web"], #results .snippet'):
-        a = res.css_first("a[href^='http']")
-        if not a:
+        a = res.css_first("a[href]")  # the result's own link; later ones are sub-links
+        if not a or not (a.attributes["href"] or "").startswith("http"):
             continue
         title = res.css_first(".title, .snippet-title, .search-snippet-title")
         desc = res.css_first(".snippet-description, .generic-snippet .content, .snippet-content")
@@ -127,9 +127,11 @@ class SearchChannel(Channel):
         return []
 
     async def _brave(self, query: str) -> list[WireSearchHit]:
-        return parse_brave(
-            await self._html(f"https://search.brave.com/search?q={quote_plus(query)}&source=web")
-        )
+        html = await self._html(f"https://search.brave.com/search?q={quote_plus(query)}&source=web")
+        hits = parse_brave(html)
+        if not hits and 'href="/go/v1/' in html:
+            raise WireFetchError("answered, but hides the addresses of its results")
+        return hits
 
     async def _searxng(self, query: str) -> list[WireSearchHit]:
         base = os.environ["WIRE_SEARXNG_URL"].rstrip("/")
