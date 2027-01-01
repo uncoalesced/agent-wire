@@ -21,7 +21,7 @@ from agent_wire import __version__
 from agent_wire.config import pq_only
 from agent_wire.engine.errors import WireFetchError
 from agent_wire.firewall.outbound_privacy import check_request, loads
-from agent_wire.firewall.ssrf_guard import ascii_url, check_resolved
+from agent_wire.firewall.ssrf_guard import ascii_url, check_policy, check_resolved
 
 DEFAULT_TIMEOUT = 12  # a stalled stage should fail fast and let the waterfall escalate
 OVERALL_FACTOR = 4  # a whole request, redirects and body included, gets this many timeouts
@@ -336,6 +336,8 @@ async def _follow(lease, impersonate, method, url, kwargs, *, cookies, clearance
         private = cookies or clearance or _has_auth(kwargs["headers"])
         if not allow_private and (private or pq_only()):
             current = _secured(current)
+        if allow_private:
+            check_policy(current)
         pin = None if allow_private else await check_resolved(current)
         current = ascii_url(current)
         jar = dict(cookies or {})
