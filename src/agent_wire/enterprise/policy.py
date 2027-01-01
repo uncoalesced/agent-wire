@@ -23,6 +23,9 @@ from urllib.parse import urlsplit
 
 from agent_wire.firewall.ssrf_guard import ascii_host, decode_host
 
+TOOLS = frozenset({"wire_read", "wire_search", "wire_feed", "wire_me", "wire_status",
+                   "wire_research", "wire_cite", "wire_run"})  # fmt: skip
+
 
 class PolicyError(ValueError):
     pass
@@ -80,6 +83,8 @@ def _clean(raw: dict) -> dict:
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                 raise PolicyError(f"{key} must be a list of strings")
             value = [ascii_host(v.strip().lower()).rstrip(".") for v in value if v.strip()]
+            if key == "disabled_tools" and (wrong := sorted(set(value) - TOOLS)):
+                raise PolicyError(f"disabled_tools: no such tool: {', '.join(wrong)}")
             out[key] = frozenset(value) if key == "disabled_tools" else tuple(value)
         elif key == "kill_switch":
             if not isinstance(value, str) or not value or "/" in value or "\\" in value:
