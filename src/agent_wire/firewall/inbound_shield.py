@@ -19,13 +19,16 @@ _FAR = r"(?:(?:9\d\d|\d{4,})(?:\.\d+)?px|\d{3,}(?:\.\d+)?(?:r?em|v[wh]))"
 _ZERO = r"0*(?:\.0*)?(?![.\d])"
 _HIDDEN_STYLE = re.compile(
     r"display\s*:\s*none"
-    r"|visibility\s*:\s*hidden"
+    r"|visibility\s*:\s*(?:hidden|collapse)"
     r"|(?<![-\w])opacity\s*:\s*0(?:\.0+)?(?![.\d])"
     r"|(?<![-\w])opacity\s*:\s*0?\.0[0-4]\d*"  # under 5%: invisible in practice
+    r"|(?<![-\w])opacity\s*:\s*0*[0-4](?:\.\d+)?%|filter\s*:\s*opacity\(\s*0(?:\.0+)?%?\s*\)"
+    rf"|(?<![-\w])scale\s*:\s*{_ZERO}|(?<![-\w])font\s*:[^;]{{0,60}}?(?<![\d.])0(?:px)?(?:/|\s)"
+    r"|(?<![-\w])left\s*:\s*(?:[5-9]\d{3}|\d{5,})(?:\.\d+)?px"
     r"|font-size\s*:\s*0(?![.\d])"
     r"|font-size\s*:\s*(?:0*[01](?:\.\d+)?|0*\.\d+)px"  # under 2px
     r"|font-size\s*:\s*0*\.[01]\d*r?em"  # under a fifth of the normal size
-    rf"|(?<![-\w])(?:left|top|right|margin-left|margin-top)\s*:\s*-{_FAR}"
+    rf"|(?<![-\w])(?:left|top|right|bottom|margin-left|margin-top)\s*:\s*-{_FAR}"
     rf"|text-indent\s*:\s*-{_FAR}"
     r"|(?<![-\w])clip\s*:\s*rect\(\s*(?:0|1px)"
     r"|clip-path\s*:\s*(?:inset\(\s*(?:50|100)%|circle\(\s*0)"
@@ -59,8 +62,14 @@ _HIDDEN_CLASSES = frozenset({
     "sr-only", "visually-hidden", "visuallyhidden", "screen-reader-text", "screen-reader-only",
     "a11y-hidden", "hidden", "d-none", "invisible",
 })  # fmt: skip
+_SR_CLASSES = _HIDDEN_CLASSES - {"hidden", "d-none", "invisible"}  # no display rule undoes these
+_SCREEN = (
+    r"(?:(?:(?:min|max)-)?(?:xs|sm|md|lg|xl|[2-9]xl|xxl)|dark):"  # a made-up prefix shows nothing
+)
+_SR_SHOWN = re.compile(rf"^(?:{_SCREEN})+not-sr-only$")
 _SHOWN_AGAIN = re.compile(
-    r"^(?:[\w-]+:)+(?:block|flex|grid|inline|inline-block|inline-flex|inline-grid|table|"
+    rf"^(?:{_SCREEN})+"
+    r"(?:block|flex|grid|inline|inline-block|inline-flex|inline-grid|table|"
     r"table-row|table-cell|contents|flow-root|list-item|visible)$"
     r"|^d-(?:sm|md|lg|xl|xxl)-(?:block|flex|inline|inline-block|inline-flex|grid|table|table-row"
     r"|table-cell)$"
@@ -86,6 +95,9 @@ _MEDIA_ALWAYS = re.compile(
     re.IGNORECASE,
 )
 _BRACE = re.compile(r"[{}]")
+_SHOWS = re.compile(r"(?:display\s*:\s*(?!none)[a-z]|visibility\s*:\s*visible)", re.IGNORECASE)
+_PRINT_ONLY = re.compile(r"@media\s+(?:only\s+)?print\b[^,]{0,200}$", re.IGNORECASE)
+_CLASS_NAME = re.compile(r"\.(-?[a-zA-Z_][\w-]*)")
 
 
 def _unwrap_media(css: str) -> str:
@@ -118,21 +130,36 @@ def _sheet_hits(css: str) -> list[int]:
     return sorted(hits)
 
 
+def _shown_classes(css: str) -> frozenset[str]:
+    """Lowercase classes named in any rule that shows something on a screen. One pass."""
+    shown, last, stack = set(), 0, []
+    for brace in _BRACE.finditer(css):
+        chunk, last = css[last : brace.start()], brace.end()
+        if brace[0] == "{":
+            stack.append(chunk)
+        elif stack:
+            selector = stack.pop()
+            if _SHOWS.search(chunk) and not any(_PRINT_ONLY.search(s) for s in stack):
+                shown.update(c.lower() for c in _CLASS_NAME.findall(selector))
+    return frozenset(shown)
+
+
 class _Sheet:
     """What the page's own <style> rules hide unconditionally."""
 
     __slots__ = ("_css", "_shown", "classes", "ids")
 
     def __init__(self, css: str = "", hits: list[int] | None = None):
-        self._css, self._shown = css, {}
+        self._css, self._shown = css, None
         classes, ids = set(), set()
         depth, counted, block_end = 0, 0, -1
         for pos in hits or ():
             if pos < block_end:  # another hit in a block we already handled
                 continue
+            floor = max(block_end, counted, 0)
             block_end = end if (end := css.find("}", pos)) >= 0 else len(css)
-            open_ = css.rfind("{", 0, pos)
-            if open_ < counted:  # another hit in a block we already handled
+            open_ = css.rfind("{", floor, pos)  # never back past a closed block: that is quadratic
+            if open_ < 0:  # a stray declaration, or a block we already handled
                 continue
             start = max(css.rfind("}", 0, open_), css.rfind("{", 0, open_)) + 1
             depth += css.count("{", counted, start) - css.count("}", counted, start)
@@ -148,12 +175,9 @@ class _Sheet:
         """A sheet-hidden class, unless another rule shows it again (.tab.active{display:block})."""
         if cls not in self.classes:
             return False
-        if (shown := self._shown.get(cls)) is None:
-            shown = self._shown[cls] = bool(re.search(
-                rf"\.{re.escape(cls)}(?![\w-])[^{{}}]*\{{[^{{}}]*?"
-                r"(?:display\s*:\s*(?!none)[a-z]|visibility\s*:\s*visible)",
-                self._css, re.IGNORECASE))  # fmt: skip
-        return not shown
+        if self._shown is None:
+            self._shown = _shown_classes(self._css)
+        return cls.lower() not in self._shown
 
 
 _NO_SHEET = _Sheet()
@@ -224,11 +248,22 @@ def _page_sheet(tree) -> _Sheet:
 _HIDDEN_CLASS_HINTS = ("hid", "only", "d-none", "invisible")
 
 
+_CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})\s?|(.))", re.DOTALL)
+
+
+def _unescape(m: re.Match) -> str:
+    if not m[1]:
+        return m[2]
+    return chr(code) if (code := int(m[1], 16)) < 0x110000 else ""
+
+
 _MAX_HEIGHT_0 = re.compile(r"max-height\s*:\s*0(?![.\d])", re.IGNORECASE)
 _OVERFLOW_HIDDEN = re.compile(r"overflow(?:-[xy])?\s*:\s*hidden", re.IGNORECASE)
 
 
 def _hidden_decl(style: str) -> str | None:
+    if "\\" in style:  # `display:n\\6f ne` is display:none to a browser
+        style = _CSS_ESCAPE.sub(_unescape, style)
     if "/*" in style:  # `display/**/:none` is still display:none to a browser
         style = _CSS_COMMENT.sub(" ", style)
     if m := _HIDDEN_STYLE.search(style):
@@ -258,7 +293,8 @@ def _hidden_reason(node, sheet: _Sheet, in_code: bool) -> str | None:
     ):
         names = cls.split()
         hit = next((c for c in names if c in _HIDDEN_CLASSES or sheet.hides(c)), None)
-        if hit and not any(_SHOWN_AGAIN.match(c) for c in names):
+        again = _SR_SHOWN if hit in _SR_CLASSES else _SHOWN_AGAIN
+        if hit and not any(again.match(c) for c in names):
             return f"class .{hit}" if hit in _HIDDEN_CLASSES else "stylesheet class"
     if sheet.ids and (attrs.get("id") or "") in sheet.ids:
         return "stylesheet id"  # never the page's own id text: this lands in the trusted header
