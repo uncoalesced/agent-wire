@@ -1,7 +1,8 @@
 """WIRE_HOME/audit.jsonl: one signed, hash-chained line per tool call.
 
-Each line carries `prev`, the SHA-256 of the previous line, and `sig`, an Ed25519 signature over the
-rest of the line. Editing, deleting or reordering a line breaks the chain; truncating the tail is
+Each line carries `prev`, the SHA-256 of the previous line, and `sig`, two signatures over the rest
+of the line: Ed25519, then ML-DSA-65 (FIPS 204). Both must hold, so a forger would have to break the
+classical and the post-quantum scheme. Editing, deleting or reordering a line breaks the chain; truncating the tail is
 caught by comparing the last sequence number against an earlier export. A line holds the tool, the
 caller, the decision, the hosts reached (never paths or query strings) and a hash of the arguments:
 no page text, no secrets, no raw arguments.
@@ -10,6 +11,7 @@ Servers that share a WIRE_HOME take turns: each append holds audit.lock and cont
 the last line on disk.
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -21,8 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA65PublicKey
 
 from agent_wire.auth.cookie_vault import _protect, _unprotect
 from agent_wire.enterprise.policy import PolicyError
@@ -34,6 +36,7 @@ else:
 
 GENESIS = "0" * 64
 LOCK_WAIT_S = 10.0
+SEED, ED_KEY, ED_SIG, ML_KEY, ML_SIG = 32, 32, 64, 1952, 3309  # bytes
 
 
 def _canon(record: dict) -> bytes:
@@ -44,9 +47,21 @@ def _digest(line: str) -> str:
     return hashlib.sha256(line.encode()).hexdigest()
 
 
-def _public_hex(key: Ed25519PrivateKey) -> str:
-    raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    return raw.hex()
+class _Signer:
+    """Both keys, made from two 32-byte seeds kept together in audit.key."""
+
+    def __init__(self, seeds: bytes):
+        if len(seeds) != 2 * SEED:
+            raise PolicyError("audit.key is not a key pair this version made; move it aside")
+        self.ed = Ed25519PrivateKey.from_private_bytes(seeds[:SEED])
+        self.ml = MLDSA65PrivateKey.from_seed_bytes(seeds[SEED:])
+
+    def sign(self, data: bytes) -> str:
+        return base64.b64encode(self.ed.sign(data) + self.ml.sign(data)).decode()
+
+    def public_hex(self) -> str:
+        keys = self.ed.public_key().public_bytes_raw() + self.ml.public_key().public_bytes_raw()
+        return keys.hex()
 
 
 @contextmanager
@@ -86,22 +101,20 @@ class AuditLog:
             self._seq, self._prev = self._tail()
             self._size = self.path.stat().st_size if self.path.exists() else 0
 
-    def _load_key(self) -> Ed25519PrivateKey:
+    def _load_key(self) -> _Signer:
         if self.key_path.exists():
-            seed = _unprotect(self.key_path.read_bytes())
-            return Ed25519PrivateKey.from_private_bytes(seed)
-        key = Ed25519PrivateKey.generate()
-        seed = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
-                                 serialization.NoEncryption())  # fmt: skip
+            return _Signer(_unprotect(self.key_path.read_bytes()))
+        seeds = os.urandom(2 * SEED)
+        key = _Signer(seeds)
         fd = os.open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as f:
-            f.write(_protect(seed))
-        self.pub_path.write_text(_public_hex(key) + "\n", encoding="ascii")
+            f.write(_protect(seeds))
+        self.pub_path.write_text(key.public_hex() + "\n", encoding="ascii")
         return key
 
     @property
     def public_key(self) -> str:
-        return _public_hex(self._key)
+        return self._key.public_hex()
 
     def _tail(self) -> tuple[int, str]:
         if not self.path.exists():
@@ -130,7 +143,7 @@ class AuditLog:
                 "prev": self._prev,
                 **fields,
             }
-            record["sig"] = self._key.sign(_canon(record)).hex()
+            record["sig"] = self._key.sign(_canon(record))
             line = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
             with self.path.open("a", encoding="utf-8", newline="\n") as f:
                 f.write(line + "\n")
@@ -144,9 +157,11 @@ class AuditLog:
 def verify(path: Path, public_key_hex: str) -> tuple[int, str | None]:
     """(lines checked, None) for an intact log, or (lines checked before the fault, what broke)."""
     try:
-        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key_hex.strip()))
+        raw = bytes.fromhex(public_key_hex.strip())
+        ed = Ed25519PublicKey.from_public_bytes(raw[:ED_KEY])
+        ml = MLDSA65PublicKey.from_public_bytes(raw[ED_KEY:])
     except ValueError:
-        return 0, "the public key is not 32 bytes of hex"
+        return 0, f"the public key is not {ED_KEY + ML_KEY} bytes of hex (audit.pub)"
     prev, seq = GENESIS, 0
     with path.open(encoding="utf-8") as f:
         for raw in f:
@@ -155,7 +170,7 @@ def verify(path: Path, public_key_hex: str) -> tuple[int, str | None]:
                 continue
             try:
                 rec = json.loads(line)
-                sig = bytes.fromhex(rec.pop("sig"))
+                sig = base64.b64decode(rec.pop("sig"), validate=True)
             except (ValueError, KeyError, TypeError):
                 return seq, f"line {seq + 1} is not a signed record"
             if rec.get("seq") != seq + 1:
@@ -163,7 +178,10 @@ def verify(path: Path, public_key_hex: str) -> tuple[int, str | None]:
             if rec.get("prev") != prev:
                 return seq, f"line {seq + 1}: chain broken (a line was changed, removed or moved)"
             try:
-                pub.verify(sig, _canon(rec))
+                if len(sig) != ED_SIG + ML_SIG:
+                    raise InvalidSignature
+                ed.verify(sig[:ED_SIG], _canon(rec))
+                ml.verify(sig[ED_SIG:], _canon(rec))
             except InvalidSignature:
                 return seq, f"line {seq + 1}: signature does not match"
             prev, seq = _digest(line), seq + 1
