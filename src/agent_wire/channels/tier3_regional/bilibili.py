@@ -20,7 +20,7 @@ MIXIN = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5,
          22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52]  # fmt: skip
 KEY_TTL_S = 6 * 3600
 _BVID = re.compile(r"(BV[0-9A-Za-z]{10})")
-_TAG = re.compile(r"<[^>]+>")
+_TAG = re.compile(r"<[^<>]+>")
 
 
 def mixin_key(img_key: str, sub_key: str) -> str:
