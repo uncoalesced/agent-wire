@@ -325,6 +325,9 @@ async def mcp_inprocess(home: Path) -> str:
     return "8 tools (2 in code mode); wire_read and wire_status answer"
 
 
+STDIO_LIMIT_S = 90.0
+
+
 async def mcp_stdio(home: Path) -> str:
     """Start the real server as a subprocess over stdio, the way MCP clients do."""
     from fastmcp import Client
@@ -336,19 +339,32 @@ async def mcp_stdio(home: Path) -> str:
     env = {"TIKTOKEN_CACHE_DIR": str(init_wire_home() / "tiktoken"), **os.environ,
            "WIRE_HOME": str(home / "stdio"), "WIRE_SHIELD_NOTIFY": "0"}  # fmt: skip
 
+    at = {}  # what each server was last asked, so a hang says where it is
+
     async def drive(args: list[str], expect: set[str]) -> None:
+        name = " ".join(args)
+        at[name] = "starting"
         transport = StdioTransport(sys.executable, ["-m", "agent_wire", *args], env=env)
         async with Client(transport) as c:
+            at[name] = "listing tools"
             names = {t.name for t in await c.list_tools()}
             assert names == expect, (args, sorted(names))
+            at[name] = "running a script"
             res = await c.call_tool("wire_run", {"code": "return [1 + 1, typeof wire.read]"})
             assert '[2,"function"]' in res.content[0].text, res.content[0].text
+            at[name] = "stopping an endless script"
             hang = await c.call_tool("wire_run", {"code": "for (;;) await 0"})
             assert "CPU time limit" in hang.content[0].text, hang.content[0].text
+            at[name] = "closing"
+        at[name] = "done"
 
-    await asyncio.gather(
+    both = asyncio.gather(
         drive(["serve"], TOOLS), drive(["serve", "--code-mode"], {"wire_run", "wire_status"})
     )
+    try:
+        await asyncio.wait_for(both, STDIO_LIMIT_S)
+    except TimeoutError:
+        raise AssertionError(f"no answer in {STDIO_LIMIT_S:g}s: {at}") from None
     return "stdio server answers in full and code mode"
 
 
