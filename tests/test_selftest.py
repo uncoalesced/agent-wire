@@ -11,6 +11,7 @@ from agent_wire.channels import MODULES
 from agent_wire.cli import app
 from agent_wire.compression import bm25_slicer
 from agent_wire.engine.http_pool import HttpPool
+from agent_wire.selftest import checks
 from agent_wire.selftest.checks import offline_checks
 from agent_wire.selftest.fakes import NetworkUsed, no_network
 from agent_wire.selftest.scenarios import scenarios
@@ -83,3 +84,9 @@ def test_token_counts_fall_back_when_tiktoken_is_unavailable(monkeypatch):
         assert text.startswith(cut) and bm25_slicer.count_tokens(cut) == 10
     finally:
         bm25_slicer._encoding.cache_clear()
+
+
+def test_a_server_that_never_answers_fails_the_check_and_says_where(tmp_path, monkeypatch):
+    monkeypatch.setattr(checks, "STDIO_LIMIT_S", 0.05)
+    with pytest.raises(AssertionError, match="no answer in 0.05s.*'serve': 'starting'"):
+        asyncio.run(checks.mcp_stdio(tmp_path))
