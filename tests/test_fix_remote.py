@@ -152,7 +152,8 @@ def test_local_http_checks_the_host_header(tmp_path, transport, path):
             with requests.Session() as s:
                 r = s.get(f"http://{name}:{port}{path}", headers=headers, timeout=5, stream=True)
                 assert (r.status_code == 421) is refused, (name, host, r.status_code)
-                r.quit_now.set()
+                if hasattr(r, "quit_now"):  # curl-cffi before 0.17
+                    r.quit_now.set()
     finally:
         proc.kill()
         proc.wait()

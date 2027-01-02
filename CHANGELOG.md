@@ -2,6 +2,10 @@
 
 All notable changes to agent-wire (`agent-wire-cli` on PyPI, the `agent-wire` Claude plugin).
 
+## Unreleased
+
+- **`wire selftest`** gives its two test servers 90 seconds to answer. If one hangs, the check fails and says where it stopped.
+
 ## 0.2.6 (January 2027)
 
 A full audit of the code, and the fixes for what it found. Several affect security, so please upgrade.
